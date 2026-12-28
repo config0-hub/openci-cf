@@ -30,7 +30,9 @@ def seal(env, key):
     # Explicit key, no repository .sops.yaml, no plaintext temporary files.
     process = subprocess.run(
         [
-            "sops",
+            os.path.join(os.environ["LAMBDA_TASK_ROOT"], "sops")
+            if "LAMBDA_TASK_ROOT" in os.environ
+            else "sops",
             "--encrypt",
             "--kms",
             key,
@@ -127,7 +129,7 @@ def submit(store, run):
     return run
 
 
-def _validate_result(raw, trigger):
+def validate_result(raw, trigger):
     """Validate the single-command XE contract before closing a standalone run."""
     invalid = "Malformed engine result"
     cf.require(isinstance(raw, dict) and set(raw) <= {"trigger_id", "status", "steps", "error"}, invalid)
@@ -167,7 +169,7 @@ def collect(store, run):
     )
     response = boto3.client("s3").get_object(Bucket=run["done_bucket"], Key=run["done_key"])
     raw = json.loads(response["Body"].read())
-    _validate_result(raw, run["run_id"])
+    validate_result(raw, run["run_id"])
     if raw["status"] == "failed":
         store.save(run, "failed")
         raise cf.Failure("Engine reported failure. Inspect the recorded stack and engine execution.")

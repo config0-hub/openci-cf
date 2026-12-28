@@ -3,9 +3,21 @@
 The reference is OpenCI-TF `origin/main` at `9e128b2`, inspected through Git
 objects. Its product starts at an authenticated GitHub comment or IAM HTTP API,
 then uses registration, Step Functions, Lambda, a durable run registry and
-aws-execution-engine. OpenCI-CF packages the stack execution and review
-workflow as a single-host CLI, worker and optional publisher adapter. Hosting
-and platform integration remain separate work.
+aws-execution-engine. OpenCI-CF includes a [hosted service](HOSTED.md),
+a single-host CLI, a shared CloudFormation worker and an optional publisher adapter.
+Config0 platform adoption remains separate work.
+
+## Hosted scope
+
+| TF boundary at `9e128b2` | Hosted CF counterpart |
+| --- | --- |
+| HTTP API and GitHub | API Gateway AWS_IAM `POST /runs` with explicit folders and three read actions. Signed PR comments use `cf`, a registered operator, pinned head and review checks. |
+| Repo settings and roles | One secret per deployment with trusted folder mappings, account role pair and external ID. ZIP Lambda infrastructure and sample target roles under `infra/`. No ECR copy or multi-repo installer. |
+| Registry and pipeline | Conditional DynamoDB writes, target locks, comment IDs, registry GSI and intent tokens. Standard Step Functions Map for concurrent previews. One ordered mutation per fresh whole-pipeline plan. |
+| Intent and execution | One-hour plan lifetime, ten-minute token and 15/60 second minimum grace. Role-bound engine dispatch via init-job for reads and direct CodeBuild machine for mutations. S3 polling with single-step verification. No wake callback. |
+| Reports and drift | Stack status, selected key names and native drift answer. No output values or raw logs in comments. |
+
+## Single-host CLI scope
 
 | OpenCI-TF source or behavior | OpenCI-CF equivalent and gap |
 | --- | --- |
@@ -47,7 +59,7 @@ and platform integration remain separate work.
 * `config0_cli/gitops/pr_machine.py` emits `tf plan [--destroy] pipeline NAME`,
   `tf apply pipeline NAME step N` or the destroy equivalent, followed by
   confirmation. `gitops/pipeline_run.py` reads the OpenCI-TF registry.
-  Neither speaks this CLI. A future CF integration needs explicit node
+  Neither currently routes to hosted CF. A CF integration needs explicit node
   translation, folder export, persisted approval identity and result routing.
   Preserve the 2026-10-12 monitored-head and two-phase mutation decisions.
   Consumers should park and resume by recorded ID. The local `collect` command

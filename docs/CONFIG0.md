@@ -1,6 +1,7 @@
 # AWS execution engine and Config0
 
-There are two entry paths. Choose one authority for a particular stack. Using
+[Hosted OpenCI-CF](HOSTED.md) provides the GitOps service and deployment.
+This page covers two other entry paths. Choose one authority for a particular stack. Using
 separate local and Config0 journals for the same target can leave stale outputs,
 a row pointing at a deleted ARN or concurrent mutations.
 
@@ -203,12 +204,8 @@ identity only, even if execution was interrupted before the terminal line.
    wrong-order and failed CREATE recovery cases against actual engine envelopes.
    Verify live role permissions and a disposable lifecycle separately. Those
    suites and deployments were outside this package build.
-5. For future **reviewed** Config0 execution, keep the above authorized path
-   separate. Persist plan review and ARN before asking for approval, resolve
-   the monitored branch head once, and bind the approved file inputs, target,
-   exact change-set ARN and one-use checkpoint in trusted platform storage.
-   Preserve 15/60-second pauses and park long work by execution ID. Revalidate
-   in the worker before execution. Keep the existing TF registry and commands
-   intact. A distributed store, authenticated reviewer and platform integration
-   are still needed. Never feed repository-supplied approvals or stack IDs to
-   the publisher or assume the local SQLite journal is a shared service.
+5. For reviewed GitOps execution, use the [hosted contract](HOSTED.md#config0-facing-contract).
+   Keep the native publisher and TF routing intact. Export the reviewed stack inputs,
+   route commands and registry watches explicitly by product, and reconcile placement
+   in Jiffy before enabling CF replay. Never feed repository-supplied approvals or
+   stack IDs to the publisher or treat the CLI journal as a distributed store.

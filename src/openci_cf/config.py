@@ -52,7 +52,14 @@ def load(path, template=True):
     if path.is_dir():
         path = inside(path.resolve(), ".openci_cf/config.yaml")
     path = path.resolve()
-    data = document(path)
+    return dict(
+        parse(document(path), template, lambda name: inside(path.parent, name).read_text()),
+        path=str(path),
+    )
+
+
+def parse(data, template, read_template):
+    """Validate the same inputs from a local folder or a pinned Git blob."""
     require(
         set(data)
         <= {
@@ -94,7 +101,7 @@ def load(path, template=True):
     if template:
         if "template" in data:
             require("template_body" not in data, "Provide one template")
-            body = inside(path.parent, data["template"]).read_text()
+            body = read_template(data["template"])
         if isinstance(params, str):
             params = json.loads(params)
         validate_inputs(body, params, caps, keys)
@@ -104,7 +111,6 @@ def load(path, template=True):
     # still binds the whole config, including gates and selected outputs.
     artifact_pin = hashlib.sha256(json.dumps([body, params, caps], sort_keys=True).encode()).hexdigest()
     return dict(
-        path=str(path),
         artifact_pin=artifact_pin,
         capabilities=caps if template else [],
         identity=f"{account}/{region}/{name}",

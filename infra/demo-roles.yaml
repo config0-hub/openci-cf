@@ -1,0 +1,90 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Example target roles for the OpenCI-CF SSM parameter demo in this Region
+Parameters:
+  ControllerRoleArn: {Type: String}
+  ExternalId: {Type: String, NoEcho: true, MinLength: 16}
+  PreviewName: {Type: String, Default: cf-preview}
+  ExecuteName: {Type: String, Default: cf-execute}
+  TargetName: {Type: String, Default: openci-cf-example, AllowedPattern: '[A-Za-z][A-Za-z0-9-]{0,127}'}
+Resources:
+  Preview:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref PreviewName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref ControllerRoleArn}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: Plan
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:ValidateTemplate
+                  - cloudformation:DescribeStackDriftDetectionStatus
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DetectStackDrift
+                  - cloudformation:DetectStackResourceDrift
+                  - cloudformation:GetTemplate
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${TargetName}/*
+  Execute:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref ExecuteName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref ControllerRoleArn}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: Execute
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteStack
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${TargetName}/*
+              - Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:AddTagsToResource
+                  - ssm:RemoveTagsFromResource
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${TargetName}-*
+  SharedReads:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ReadStack
+      Roles: [!Ref Preview, !Ref Execute]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - cloudformation:DescribeStacks
+              - cloudformation:ListStackResources
+              - cloudformation:DescribeStackEvents
+              - cloudformation:DescribeChangeSet
+            Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${TargetName}/*
+          - Effect: Allow
+            Action: [ssm:GetParameter, ssm:GetParameters, ssm:ListTagsForResource]
+            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${TargetName}-*
+Outputs:
+  PreviewRoleArn: {Value: !GetAtt Preview.Arn}
+  ExecuteRoleArn: {Value: !GetAtt Execute.Arn}

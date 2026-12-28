@@ -1,7 +1,9 @@
 # OpenCI-CF
 
 OpenCI-CF is a Python package for reviewing and executing AWS CloudFormation changes.
-Run it from a trusted checkout on one Linux host. Plan with a target AWS session,
+[Deploy the hosted service](docs/HOSTED.md) for Config0-compatible IAM reads,
+GitHub PR commands, DynamoDB history and execution through an existing AWS engine.
+The following guide covers the separate single-host CLI. Plan with a target AWS session,
 inspect the saved change set, then confirm execution locally or through an existing
 AWS execution engine. CloudFormation holds stack state. A private SQLite journal
 tracks the ARN, plans, confirmations and results.
@@ -162,7 +164,7 @@ There is no distributed lock across separate journals.
 * [OpenCI-TF mapping](docs/MAPPING.md) identifies implemented behavior and gaps.
 
 ```bash
-python -m pip install build 'setuptools>=68' wheel pytest boto3 PyYAML
+python -m pip install build 'setuptools>=68' wheel pytest boto3 PyYAML 'moto[dynamodb,s3,sts]>=5.1,<6'
 scripts/check.sh
 python -m pip install dist/openci_cf-0.1.0-py3-none-any.whl
 ```

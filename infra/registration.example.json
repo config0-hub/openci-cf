@@ -1,0 +1,26 @@
+{
+  "trigger_id": "demo",
+  "repo": "my-org/infra",
+  "base": "main",
+  "github_token": "REPLACE",
+  "webhook_secret": "REPLACE",
+  "operators": ["ci-service"],
+  "require_approval": true,
+  "reviewers": ["reviewer"],
+  "callers": {
+    "arn:aws:iam::111122223333:role/config0-executor": ["plan", "report", "drift"]
+  },
+  "external_id": "REPLACE",
+  "roles": {
+    "preview": "arn:aws:iam::123456789012:role/cf-preview",
+    "execute": "arn:aws:iam::123456789012:role/cf-execute"
+  },
+  "enable_apply": false,
+  "targets": {
+    "examples/demo": {
+      "identity": "123456789012/us-east-1/openci-cf-example",
+      "apply": false,
+      "destroy": false
+    }
+  }
+}

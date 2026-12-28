@@ -1,0 +1,124 @@
+"""Config0's registry keys and conditional updates for durable ownership."""
+
+import hashlib
+import json
+import os
+import re
+import time
+
+import boto3
+from botocore.exceptions import ClientError
+
+from ..cloudformation import require
+from .github import digest
+
+
+STATUS_RANK = {
+    "accepted": 0,
+    "submitting": 1,
+    "running": 1,
+    "succeeded": 2,
+    "failed": 3,
+    "infrastructure_error": 3,
+}
+
+
+class Conflict(Exception):
+    pass
+
+
+def folder_key(name):
+    return "folder#" + hashlib.sha256(name.encode()).hexdigest()
+
+
+class Registry:
+    def __init__(self):
+        self.table = boto3.resource("dynamodb").Table(os.environ["REGISTRY"])
+
+    def get(self, pk, sk="meta"):
+        item = self.table.get_item(Key=dict(pk=pk, sk=sk), ConsistentRead=True).get("Item")
+        # No fractional values are written to the registry.
+        return json.loads(json.dumps(item, default=int))
+
+    def put(self, row):
+        revision = row.get("revision", 0)
+        condition = {"ConditionExpression": "attribute_not_exists(pk)"}
+        if revision:
+            condition = dict(
+                ConditionExpression="revision = :expected",
+                ExpressionAttributeValues={":expected": revision},
+            )
+        now = int(time.time())
+        if "status" in row:
+            row["status_rank"] = STATUS_RANK[row["status"]]
+        if row["pk"].startswith(("run#", "intent#")):
+            row.setdefault("created_at", now)
+            row.setdefault("expire_ttl", row["created_at"] + 90 * 86400)
+        update = dict(row, revision=revision + 1, updated_at=now)
+        try:
+            self.table.put_item(Item=update, **condition)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                raise Conflict from None
+            raise
+        row.update(update)
+
+    def accept(self, settings, source, key, request):
+        trigger = settings["trigger_id"]
+        repo = settings["repo"]
+        run_id = digest([trigger, repo, source, key])
+        now = int(time.time())
+        row = dict(
+            request,
+            pk="run#" + run_id,
+            sk="meta",
+            run_id=run_id,
+            created_at=now,
+            trigger_id=trigger,
+            repo_name=repo,
+            ingress_source=source,
+            fingerprint=digest(request),
+            status="accepted",
+            gsi1pk="repo#" + trigger,
+            gsi1sk=f"{now:020d}#{run_id}",
+        )
+        try:
+            self.put(row)
+            return row, True
+        except Conflict:
+            existing = self.get(row["pk"])
+            if existing["fingerprint"] != row["fingerprint"]:
+                raise Conflict from None
+            return existing, False
+
+    def lock(self, run, identity):
+        pk = "stack#" + identity
+        target = self.get(pk) or dict(pk=pk, sk="meta")
+        require("owner" not in target, "Target busy")
+        target.update(owner=run["run_id"])
+        self.put(target)
+        return target
+
+    def owned(self, run, identity):
+        target = self.get("stack#" + identity)
+        require(target["owner"] == run["run_id"], "Lock lost")
+        return target
+
+
+def registration():
+    arn = os.environ["REGISTRATION"]
+    settings = json.loads(boto3.client("secretsmanager").get_secret_value(SecretId=arn)["SecretString"])
+    require(
+        re.fullmatch("[A-Za-z0-9._=-]{1,128}", settings["trigger_id"])
+        and isinstance(settings["callers"], dict)
+        and all(
+            isinstance(actions, list) and set(actions) <= {"plan", "drift", "report"}
+            for actions in settings["callers"].values()
+        )
+        and isinstance(settings.get("reviewers", []), list)
+        and settings["github_token"]
+        and len(settings["webhook_secret"]) >= 32
+        and isinstance(settings["operators"], list),
+        "Invalid registration",
+    )
+    return settings

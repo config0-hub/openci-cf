@@ -2,3 +2,5 @@ recursive-include docs *.md
 recursive-include tests *.py
 recursive-include examples *.yaml
 include scripts/check.sh
+recursive-include infra *.yaml *.json
+include scripts/package-hosted.sh
