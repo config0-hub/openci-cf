@@ -1,0 +1,23 @@
+name: Test package
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.10', '3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements-ci.txt
+      - run: ruff check src tests
+      - run: scripts/check.sh
+      - if: matrix.python == '3.12'
+        run: |
+          cfn-lint infra/*.yaml
+          curl --fail --location --retry 3 -o .build/sops https://github.com/getsops/sops/releases/download/v3.9.4/sops-v3.9.4.linux.amd64
+          SOPS_BIN=.build/sops scripts/package-hosted.sh

@@ -1,0 +1,1 @@
+"""OpenCI for AWS CloudFormation."""

@@ -1,0 +1,286 @@
+# Hosted OpenCI-CF
+
+Use this deployment for one trusted GitHub repository, one registered trigger and one
+target account. It needs an existing aws-execution-engine installation. Keep one writer
+for a stack. The service, local CLI and Config0 native publisher have independent journals.
+
+The HTTP API accepts signed read requests. GitHub issue comments on open PRs drive
+review and confirmation. Both create DynamoDB run records and start a Standard Step
+Functions execution. A Lambda controller dispatches one engine job per selected folder.
+Only IDs, folder names and control information pass through Step Functions. The
+controller reloads registration, state and pinned inputs in new invocations. It never
+checks out a working tree. The hosted path has no dependency on CLI SQLite or Jiffy.
+
+## Build and verify offline
+
+Use Linux x86-64, Python 3.12 and the official SOPS 3.9.4 linux.amd64 binary on PATH
+or set `SOPS_BIN`. The packaging script verifies the SHA-256 pinned by OpenCI-TF
+`docker/Dockerfile` at `9e128b2`. Package installation may access a package index.
+Tests use synthetic identities, Moto, fake GitHub and engine transports, and a local
+HTTP server. They require no AWS account or GitHub token.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-ci.txt
+ruff check src tests
+cfn-lint infra/*.yaml
+python -m pytest -q tests/test_hosted.py
+scripts/check.sh
+scripts/package-hosted.sh
+```
+
+CI pins the test, build and lint tools in [requirements-ci.txt](../requirements-ci.txt).
+Use the virtual environment's Ruff 0.17.8 with its full default checks. For a
+clean local lint check run `mkdir -p .build/clean` and
+`HOME="$PWD/.build/clean" XDG_CONFIG_HOME="$PWD/.build/clean" .venv/bin/ruff check src tests`.
+Python 3.12 also installs the pinned CloudFormation linter.
+
+The last two build commands produce the source distribution, installed wheel and
+`dist/hosted.zip`. The tests invoke the handlers in workflow order, intercept
+SOPS and the engine, execute the actual ZIP runner with fake AWS responses,
+and check the registry and PR comments. They exercise pending markers, both
+dispatch lanes, token reuse, changed heads, two checkpoints and reverse deletion.
+A subprocess test also decodes the plan and mutation commands and runs them in
+an empty virtual environment with engine dependencies supplied via `PYTHONPATH`.
+It verifies that missing credentials yield a controlled result. Fault tests cover
+interrupted waits, concurrent lock acquisition, lost terminal writes, explicit
+rejections, ambiguous submissions and output validation after CREATE.
+They do not substitute for a deployed IAM, Step Functions, GitHub or KMS test.
+
+## Operator installation
+
+The following instructions concern real infrastructure. Review permissions and costs
+before deployment. Use a dedicated test account first.
+
+1. Prepare a private deployment bucket and an **existing** engine in the same commercial
+   AWS Region. Use its permitted package and done buckets, SOPS KMS key ARN, init-job
+   Lambda ARN and CodeBuild state machine ARN. Both engine lanes need Python 3,
+   boto3, KMS decrypt and access to their package and done locations. Enforce exclusive
+   trusted writers for deployment code, engine packages and results. An engine with
+   untrusted tenants able to replace code or publish arbitrary done objects is unsuitable.
+   Use standard S3 encryption or extend the policies for bucket-specific KMS keys.
+   The controller needs ListBucket on the done bucket to distinguish a missing key
+   from access denied. Configure retention on both engine buckets.
+2. Create a Secrets Manager secret with the JSON shape in
+   [registration.example.json](../infra/registration.example.json), encrypted
+   with the service default key. Replace every example, including a unique random
+   webhook secret of at least 32 characters and a separate random STS external ID.
+   Use a GitHub token restricted to this repo with contents and metadata read,
+   permission to check collaborators and read PRs/reviews, and write issue comments.
+   Keep credentials out of git, deployment parameters and Lambda logs. Keep
+   `enable_apply` false through read verification. The controller reads current
+   settings per task. Use a new deployment for another repository or trigger.
+3. Upload `dist/hosted.zip` under a new immutable key. Deploy
+   [hosted.yaml](../infra/hosted.yaml) with CloudFormation and `CAPABILITY_IAM`.
+   Set `CodeBucket`, `CodeKey`, `RegistrationSecretArn`, `PackageBucket`, `DoneBucket`,
+   `SopsKeyArn`, `EngineInitArn`, `EngineCodeBuildArn`, `PreviewRoleArn` and
+   `ExecuteRoleArn`. The last two must match the prospective target roles in
+   the secret. The controller compares both registered lanes with the deployed
+   ARNs before assuming either role. The ingress, controller and terminal-event
+   finalizer share a ZIP and have separate IAM roles.
+   Use a new code key for upgrades. Drain runs before updates or deletion.
+4. Create the dedicated roles in the target account. For the repository's
+   `examples/demo`, deploy [demo-roles.yaml](../infra/demo-roles.yaml) in the
+   stack Region with `CAPABILITY_NAMED_IAM`, the hosted stack's
+   `ControllerRoleArn` output and the matching `ExternalId` via a secure channel.
+   The defaults assume `cf-preview`, `cf-execute`, `openci-cf-example` and an
+   auto-named SSM parameter. Adapt resource permission boundaries for other
+   templates. Verify actual resource names and permissions in a sandbox.
+   OpenCI-TF executor roles deny CloudFormation. Preview needs change-set creation,
+   stack reads, drift and underlying read permissions. Keep execution and deletion
+   exclusive to the execution role. Restrict any existing CloudFormation service
+   role attached to the stack too. Review template transforms, macros, dynamic
+   references, custom resources and resource permissions before allowing planning.
+   Even an unexecuted CREATE plan can reserve a stack name.
+5. Give the Config0 executor `execute-api:Invoke` on output `InvokeRunsArn`.
+   Register the pathless IAM role ARN in `callers` with its allowed actions.
+   The service canonicalizes STS assumed-role callers. Give trusted readers
+   `dynamodb:GetItem` and `dynamodb:Query` on the `RegistryTable` table and
+   Query on its `/index/repo_created` ARN. Restrict writes and direct Lambda
+   and Step Functions invocation to deployment services. Registry readers
+   can see plans, target IDs and short-lived PR tokens.
+6. Register output `WebhookUrl` on the repository for issue comments with JSON,
+   TLS verification and the same HMAC secret. List allowed commenting accounts
+   in `operators`. Each must currently have write access. Use a private repository
+   with trusted contributors. The current PR must target `base` in this repo,
+   with its head in the same repo. With the default `require_approval: true`,
+   a configured reviewer other than the PR author must have an effective approval
+   on this head. A subsequent dismissal or request for changes by that reviewer
+   invalidates it. The service checks at intent creation, confirmation and after grace.
+7. Add the registered folder at a commit, following the [CLI example](../examples/demo).
+   Paths are repo-relative ASCII letters, digits, dots, underscores, dashes and
+   slashes, up to 192 characters. Empty, dot, parent and .git components are
+   refused. The hosted parser reads only the requested config, template and
+   pipeline using the GitHub contents API at a full commit SHA. YAML aliases are
+   disabled. Template paths are relative to the config directory. Timeout must
+   be 61–3300 seconds. Register the exact `account/region/name` as `identity`.
+   For an existing stack seed `stack_id` in the trusted target binding before
+   the first run. A repository `cloudformation_stack_id` can only echo an
+   established ARN. No name adoption. For changes require all three gates,
+   `enable_apply: true`, the appropriate target boolean `apply` or `destroy`,
+   and the matching folder `apply.allow` or `destroy.allow`. Replan after changes.
+
+## Commands
+
+Post each line separately on the PR. Read the returned review and replace the token
+with the value from the corresponding intent. Do not automate approvals from prose.
+
+```text
+cf plan examples/demo
+cf apply examples/demo
+cf apply confirm 0123abcd
+cf report examples/demo
+cf drift examples/demo
+cf plan --destroy examples/demo
+cf destroy examples/demo
+cf destroy confirm 4567abcd
+```
+
+Read commands accept comma-separated folders. For a pipeline, put a file named
+`.openci_cf/pipelines/demo.yaml` at the pinned commit, for example
+
+```yaml
+steps:
+  - folder: examples/demo
+  - parallel:
+      - folder: service/a
+      - folder: service/b
+```
+
+Register each folder and use `cf plan pipeline demo`, then `cf apply pipeline demo
+step 1` and `cf apply confirm TOKEN`. After success, post a new whole-pipeline
+plan before step 2 and again before step 3. Each new plan must be created in a
+later epoch second than the previous checkpoint. All previews run concurrently,
+including serial groups. All must succeed. Each mutation handles one folder,
+in flattened order, or reversed for `cf plan --destroy pipeline demo` and
+`cf destroy pipeline demo step N`. The first step defaults to 1. Progress is
+scoped to trigger, repository, PR, head, action, name and pipeline digest.
+For each earlier folder, the current stack record must still identify the
+successful confirmation and its exact ARN. The gate checks the terminal run
+and folder, input digest, checkpoint position and sequence of predecessor IDs.
+A replacement, opposite mutation, missing terminal success or expired history
+invalidates that checkpoint and its successors. After a fresh full plan you
+can restart at step 1 on the same head. Deployments upgrading from count-only
+checkpoints must replan and restart at step 1.
+Use separate plans when resources must exist before downstream previews can run.
+`cf drift pipeline demo` and `cf report pipeline demo` use the same folder list.
+
+The latest successfully published PR plan must match the current target,
+commit and inputs, be under one hour old, and remain the selected plan for
+every folder. A newer successful API preview also displaces a PR plan and
+cannot authorize a change. Pending CREATE reviews can be reopened with the
+same AWS inputs. Intent lasts 600 seconds and carries an eight-character
+hex token visible in the PR. Authorization still requires a signed fresh event
+from an allowed operator. Each confirmation consumes the token conditionally
+while it is valid, before a Step Functions pause of at least 15 seconds for apply
+or 60 for destroy. Expiry during the pause does not revoke an already consumed
+token. The controller verifies ownership by the same confirmation run, elapsed
+grace, current PR, approval, plan freshness and all target gates before dispatch.
+Closing the PR or revoking the gate during grace blocks dispatch at recheck.
+Later changes can still race a dispatched job. Execution verifies the change
+set again in AWS. Deletion rechecks the exact ARN and inventory. It cannot
+predict every retention rule or eliminate an external race.
+
+## Config0-facing contract
+
+Map `ApiUrl` to `api_url` (no trailing route), `WebhookUrl` to `webhook_url`,
+and `RegistryTable` to `run_registry_table_name`. Record trigger, owner, bare
+repo and Region alongside them. This service uses a registration secret in place
+of TF's settings table. It does not supply a TF add-on registration or token store.
+
+* `config0_cli/gitops/api_run.py` signs `POST /runs` for service `execute-api`.
+  Send exactly the fields below. Only plan, report and drift are accepted, with
+  1–20 unique explicit folders. The normal idempotency key is `c0-<record_id>`
+  (8–128 characters matching `[A-Za-z0-9._=-]+`). A retry returns the original
+  ID with `created=false`. Different content under that key returns 409.
+  Example response is HTTP 202 with `{"run_id":"…","created":true}`.
+  A 503 after a start attempt may be ambiguous. Retry the same request.
+
+```json
+{"trigger_id":"demo","commit_hash":"0123456789abcdef0123456789abcdef01234567","action":"plan","idempotency_key":"c0-12345678","folder_mode":"explicit","folders":["examples/demo"]}
+```
+
+* `config0_cli/gitops/registry.py` reads `run#<id>/meta`, GSI `repo_created`
+  with `gsi1pk=repo#<trigger_id>` and `gsi1sk=<20-digit epoch>#<id>`, and
+  `run#<id>/folder#<sha256(folder)>`. Use the stored `folder`, `status` and
+  optional boolean `drift_detected`. True wins in aggregate. False requires
+  every answer. Absence means unknown. Run states are accepted, running,
+  succeeded, failed and infrastructure_error. The latter three are terminal.
+  Folder rows include sanitized plan or status evidence and the engine ID.
+  No TF policy checks are synthesized.
+* For `gitops/pr_machine.py`, change the command prefix to `cf` in the CF
+  adapter. Match numeric `command_comment_id` exactly, with
+  `notification_target.type=github_pr` and PR number. A destroy plan uses
+  `action=plan_destroy`. Pipeline intents carry `pipeline_step`. Confirmation
+  carries no such field and adds `pipeline`, `step_index`, `step_count` on
+  success. Parse the fenced JSON fields `intent_id`, `confirm_token`,
+  `expires_at`, `pipeline` and `step`. Confirm only after reading
+  `intent#<token>/meta` and matching source run, action, PR, trigger, head,
+  folder or checkpoint and pipeline digest. The digest is SHA-256 of compact
+  JSON arrays of folder groups in forward order, matching `gitops/records.py`.
+* Persist the accepted ID before parking via `CONFIG0_REGISTRY_WATCH` in the
+  existing worker model. Resume from DynamoDB, including failed terminals.
+  Jiffy's `gitops/pipeline_run.py` currently selects TF steps. Its translator
+  and SaaS day-one code path refuse CF replay. Jiffy still needs its own CF
+  add-on mapping, reviewed source export, typed steps and approval, watch and
+  write-back routing. Never relabel a CF action as Terraform. The separate
+  [native publisher](CONFIG0.md) retains placement, identity and output handling.
+  Hosted reports verify selected keys and return names and status only. Values
+  stay out of engine logs, PRs and this registry.
+
+## Dispatch and recovery
+
+Every execution uses fresh STS credentials checked against target account and
+assumed-role session in both controller and runner. Only the trusted runner,
+CloudFormation module and SOPS/KMS-encrypted environment enter the ZIP. The
+fixed command `python3 -s runner.py` preserves the engine's `PYTHONPATH`
+for boto3 under `/opt/engine`. The eight engine fields follow the TF payload. Reads use RequestResponse init-job
+with Lambda up to 800 seconds and CodeBuild above that. Mutations start the
+CodeBuild machine directly with string fields, derived numeric timeouts and a
+unique execution name. Acknowledgement never proves completion. The workflow
+polls `s3://<done>/<execution_id>/done` every 60 seconds. It checks object age,
+trigger, single step, exit, markers, digest, ARN and operation-specific evidence.
+CREATE and UPDATE depend on the worker's token-matched stack event and final
+read, except a stable no-change update. Delete requires exact absence or
+DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
+
+* The controller records `dispatch_possible=true` just before sending an
+  engine request. STS, packaging and upload failures release the lock. The
+  exact init-job refusal `{"status":"error","errors":["…"]}` and definite
+  first-attempt client rejections also release it. A singular `error`,
+  malformed acknowledgment, timeout or ambiguous duplicate execution keeps
+  the lock until reconciliation.
+* A scoped EventBridge rule invokes the finalizer for ABORTED, FAILED and
+  TIMED_OUT Step Functions executions, including a stop during grace. It
+  verifies the workflow and execution ARN, records infrastructure_error for
+  unfinished runs and releases only undispatched or settled targets. Duplicate
+  events preserve terminal outcomes and cannot release another run's locks.
+  Event delivery can be delayed or missed. Check the actual execution and
+  registry before proceeding. A stopped workflow does not cancel an engine job.
+* Inspect the run, folder and `stack#<identity>/meta` rows and Step Functions
+  execution by run ID. Preserve evidence. A missing or malformed answer, lost
+  acknowledgement or interrupted dispatch can retain an owner lock. Never
+  resubmit a mutation blindly. Verify controller and engine termination, the
+  done object and actual stack in AWS. Reconcile the ARN and pending review
+  under operator control. Only then conditionally remove that exact owner,
+  checking revision and incrementing it. Start a new plan. The service does
+  no automated takeover, rollback, change-set cleanup or unconfirmed adoption.
+* A deleted target keeps its historical ARN as a tombstone for subsequent
+  pipeline destroy previews. Remove stale ARN echoes before a new CREATE.
+  For a pending CREATE the runner describes the recorded ARN. It reuses a
+  change set only in REVIEW_IN_PROGRESS with the same inputs and a verified
+  executable review. Different inputs in that state need explicit cleanup.
+  If CREATE completed but output validation failed, correct the requested keys
+  and plan again. A stable stack gets a fresh UPDATE preview on the same ARN.
+  This does not grant credit for the failed confirmation. Inspect partial
+  failures before proceeding. The table is retained on stack
+  deletion. Run, folder and intent history expire via DynamoDB TTL after 90 days.
+  Stack identities persist. Checkpoint credit requires retained run evidence.
+* The initial release uses polling, one attempt per folder and bounded reviews.
+  Job JSON must be under 120,000 bytes and review JSON under 90,000 characters.
+  A combined PR review at or above 60,000 characters fails closed. Split large
+  requests. A missing PR result notification does not undo an executed change.
+  Check `notification_failed` and registry status. There is no S3 callback,
+  arbitrary artifact API, GitHub App installer, automatic discovery or live
+  deployment verification in the offline suite.

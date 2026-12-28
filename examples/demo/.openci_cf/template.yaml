@@ -1,0 +1,13 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Message:
+    Type: String
+Resources:
+  Greeting:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Type: String
+      Value: !Ref Message
+Outputs:
+  ParameterName:
+    Value: !Ref Greeting

@@ -1,0 +1,1007 @@
+"""Offline end-to-end tests. Drive each transition through a new handler invocation."""
+
+import base64
+import contextlib
+import hmac
+import io
+import json
+import os
+import runpy
+import shlex
+import subprocess
+import sys
+import time
+import venv
+import zipfile
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import boto3
+import pytest
+from botocore.exceptions import ClientError
+from conftest import ACCOUNT, ARN, CHANGE, DATA, NAME, REGION
+from moto import mock_aws
+
+from openci_cf.cloudformation import Failure
+from openci_cf.hosted import github, ingress, transport, workflow
+from openci_cf.hosted.registry import Registry, folder_key
+
+SHA = "a" * 40
+ROLE = "arn:aws:sts::111122223333:assumed-role/config0-executor/ci"
+FOLDER = "examples/demo"
+
+
+class FakeStack:
+    status = None
+    called = None
+    token = None
+
+    def __init__(self, name=NAME):
+        self.name = name
+        self.arn = ARN.replace("/example/", f"/{name}/")
+
+    def describe_stacks(self, StackName):
+        if self.status is None:
+            assert StackName == self.name
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationError",
+                        "Message": f"Stack with id {self.name} does not exist",
+                    }
+                },
+                "DescribeStacks",
+            )
+        assert StackName == self.arn
+        return {
+            "Stacks": [
+                {
+                    "StackId": self.arn,
+                    "StackName": self.name,
+                    "StackStatus": self.status,
+                    "Outputs": [{"OutputKey": "URL", "OutputValue": "sensitive-output"}],
+                }
+            ]
+        }
+
+    def validate_template(self, TemplateBody):
+        assert TemplateBody == DATA["template_body"]
+
+    def create_change_set(self, **kwargs):
+        assert kwargs["Parameters"] == [{"ParameterKey": "Message", "ParameterValue": "private"}]
+        self.op = kwargs["ChangeSetType"]
+        if self.op == "CREATE":
+            self.status = "REVIEW_IN_PROGRESS"
+        return {"StackId": self.arn, "Id": CHANGE}
+
+    def describe_change_set(self, **kwargs):
+        assert kwargs == {"StackName": self.arn, "ChangeSetName": CHANGE}
+        return {
+            "StackId": self.arn,
+            "ChangeSetId": CHANGE,
+            "Status": "CREATE_COMPLETE",
+            "ExecutionStatus": "AVAILABLE",
+            "Changes": [{"ResourceChange": {"Action": "Add", "LogicalResourceId": "Demo"}}],
+        }
+
+    def execute_change_set(self, StackName, ChangeSetName, ClientRequestToken):
+        assert StackName == self.arn and ChangeSetName == CHANGE
+        self.called = self.op
+        self.token = ClientRequestToken
+        self.status = self.op + "_COMPLETE"
+
+    def describe_stack_events(self, StackName):
+        return {
+            "StackEvents": [
+                {
+                    "StackId": self.arn,
+                    "PhysicalResourceId": self.arn,
+                    "ResourceType": "AWS::CloudFormation::Stack",
+                    "ResourceStatus": self.status,
+                    "ClientRequestToken": self.token,
+                }
+            ]
+        }
+
+    def detect_stack_drift(self, StackName):
+        assert StackName == self.arn
+        return {"StackDriftDetectionId": "abc"}
+
+    def describe_stack_drift_detection_status(self, StackDriftDetectionId):
+        return {
+            "StackId": self.arn,
+            "StackDriftDetectionId": "abc",
+            "DetectionStatus": "DETECTION_COMPLETE",
+            "StackDriftStatus": "DRIFTED",
+        }
+
+    def list_stack_resources(self, StackName):
+        return {
+            "StackResourceSummaries": [
+                {
+                    "LogicalResourceId": "Demo",
+                    "ResourceType": "AWS::S3::Bucket",
+                    "ResourceStatus": "CREATE_COMPLETE",
+                }
+            ]
+        }
+
+    def delete_stack(self, StackName, ClientRequestToken):
+        assert StackName == self.arn
+        self.called = "DELETE"
+        self.status = "DELETE_COMPLETE"
+
+
+class Harness:
+    comment_id = 0
+    head = SHA
+    now = 0
+    approved = True
+    invalid_ack = False
+    ack = None
+    runner_exit = 0
+    account = ACCOUNT
+
+    def __init__(self, monkeypatch, tmp_path):
+        self.tmp = tmp_path
+        self.stack = FakeStack()
+        self.second = FakeStack("other")
+        self.comments = []
+        self.settings = json.loads(Path("infra/registration.example.json").read_text())
+        self.settings.update(webhook_secret="s" * 32, enable_apply=True, external_id="external")
+        self.target = self.settings["targets"][FOLDER]
+        self.target.update(identity=f"{ACCOUNT}/{REGION}/{NAME}", apply=True, destroy=True)
+        self.data = DATA.copy()
+        self.pipeline = {"steps": [{"folder": FOLDER}]}
+        self.s3 = boto3.client("s3")
+        for bucket in ("packaging", "results"):
+            self.s3.create_bucket(Bucket=bucket)
+        self.db = Registry()
+        self.db.table.meta.client.create_table(
+            TableName="runs",
+            BillingMode="PAY_PER_REQUEST",
+            AttributeDefinitions=[
+                {"AttributeName": k, "AttributeType": "S"} for k in ("pk", "sk", "gsi1pk", "gsi1sk")
+            ],
+            KeySchema=self.schema(""),
+            GlobalSecondaryIndexes=[
+                {
+                    "IndexName": "repo_created",
+                    "KeySchema": self.schema("gsi1"),
+                    "Projection": {"ProjectionType": "ALL"},
+                }
+            ],
+        )
+        self.keys = {}
+        self.requests = []
+        self.assumes = []
+        self.outer = {}
+        monkeypatch.setattr(boto3, "client", self.aws)
+        monkeypatch.setattr(transport, "seal", self.encrypt)
+        monkeypatch.setattr(github.GitHub, "request", lambda _, *args: self.github(*args))
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+        clock = time.time
+        from openci_cf.hosted import registry
+
+        for module in (workflow, workflow.gates, registry):
+            monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: clock() + self.now))
+        real_collect = transport.collect
+        monkeypatch.setattr(
+            transport,
+            "collect",
+            lambda row: real_collect(dict(row, submitted_at=row["submitted_at"] - self.now)),
+        )
+
+    @staticmethod
+    def schema(prefix):
+        return [
+            {"AttributeName": prefix + k, "KeyType": t} for k, t in (("pk", "HASH"), ("sk", "RANGE"))
+        ]
+
+    def encrypt(self, env, key):
+        assert key == "kms" and env["AWS_ACCESS_KEY_ID"] == "target"
+        token = os.urandom(16).hex().encode()
+        self.keys[token] = env
+        return token
+
+    def github(self, path, body=None):
+        if path.startswith("collaborators/"):
+            return {"permission": "write"}
+        if path == "pulls/7":
+            repo = {"full_name": self.settings["repo"]}
+            return {
+                "state": "open",
+                "head": {"sha": self.head, "repo": repo},
+                "base": {"ref": "main", "repo": repo},
+                "user": {"login": "author"},
+            }
+        if path.startswith("pulls/7/reviews"):
+            return [
+                {
+                    "state": "APPROVED" if self.approved else "DISMISSED",
+                    "commit_id": self.head,
+                    "user": {"login": "reviewer"},
+                }
+            ]
+        if path == "issues/7/comments":
+            self.comments.append(body["body"])
+            return {}
+        assert path.startswith("contents/") and path.endswith("?ref=" + SHA)
+        data = dict(self.data, stack_name="other") if path.startswith("contents/other/") else self.data
+        blob = json.dumps(self.pipeline if "pipelines/" in path else data).encode()
+        return {
+            "type": "file",
+            "size": len(blob),
+            "encoding": "base64",
+            "content": base64.b64encode(blob).decode(),
+        }
+
+    def aws(self, service, **kwargs):
+        if service == "secretsmanager":
+            return SimpleNamespace(
+                get_secret_value=lambda **k: {"SecretString": json.dumps(self.settings)}
+            )
+        if service == "stepfunctions":
+            return SimpleNamespace(start_execution=self.start)
+        if service == "sts":
+            return SimpleNamespace(
+                assume_role=self.assume,
+                get_caller_identity=lambda: {"Account": self.account, "Arn": self.role},
+            )
+        if service == "lambda":
+            return SimpleNamespace(invoke=self.invoke)
+        if service == "cloudformation":
+            return (
+                self.second if json.loads(os.environ["OPENCI_CF_JOB"])["name"] == "other" else self.stack
+            )
+        assert service == "s3"
+        return self.s3
+
+    def assume(self, **kwargs):
+        assert kwargs["ExternalId"] == "external"
+        self.assumes.append(kwargs["RoleArn"])
+        self.role = f"arn:aws:sts::{ACCOUNT}:assumed-role/{kwargs['RoleArn'].split('/')[-1]}/{kwargs['RoleSessionName']}"
+        return {
+            "Credentials": {
+                "AccessKeyId": "target",
+                "SecretAccessKey": "secret",
+                "SessionToken": "session",
+            }
+        }
+
+    def invoke(self, Payload, **kwargs):
+        payload = json.loads(Payload)
+        assert len(payload) == 8
+        self.requests.append(payload)
+        ack = self.ack or {
+            "status": "ok",
+            "trigger_id": "bad" if self.invalid_ack else payload["trigger_id"],
+        }
+        return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(ack).encode())}
+
+    def start(self, stateMachineArn, name, input):
+        if stateMachineArn == "outer":
+            assert json.loads(input) == {"run_id": name}
+            self.outer[name] = input
+        else:
+            assert stateMachineArn == "inner"
+            payload = json.loads(input)
+            assert payload["execution_target"] == "codebuild" and payload["trigger_id"] == name
+            assert payload["sfn_timeout_seconds"] == 2250 and payload["build_timeout_minutes"] == 31
+            assert payload["timeout_seconds"] == "1650"
+            self.requests.append(payload)
+        return {"executionArn": "arn:aws:states:execution:" + name}
+
+    def engine(self, payload):
+        trigger = payload["trigger_id"]
+        assert payload["s3_package_uri"] == f"s3://packaging/{trigger}.zip"
+        assert payload["done_endpoint"] == f"s3://results/{trigger}/done"
+        assert json.loads(base64.b64decode(payload["commands_b64"])) == ["python3 -s runner.py"]
+        blob = self.s3.get_object(Bucket="packaging", Key=trigger + ".zip")["Body"].read()
+        root = self.tmp / trigger
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            assert set(archive.namelist()) == {"cloudformation.py", "runner.py", "secrets.enc.json"}
+            env = self.keys[archive.read("secrets.enc.json")]
+            archive.extractall(root)
+        out = io.StringIO()
+        with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(out):
+            patch.syspath_prepend(str(root))
+            patch.delitem(sys.modules, "cloudformation", raising=False)
+            for k, v in env.items():
+                patch.setenv(k, v)
+            with pytest.raises(SystemExit) as stopped:
+                runpy.run_path(str(root / "runner.py"), run_name="__main__")
+            sys.modules.pop("cloudformation", None)
+            assert stopped.value.code == self.runner_exit, out.getvalue()
+        status = "failed" if self.runner_exit else "succeeded"
+        result = {
+            "trigger_id": trigger,
+            "status": status,
+            "steps": [
+                {
+                    "step_name": "step-0",
+                    "duration_seconds": 1,
+                    "status": status,
+                    "exit_code": self.runner_exit,
+                    "output": out.getvalue(),
+                }
+            ],
+        }
+        self.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(result).encode())
+        self.result = result
+
+    def api(self, action="plan", **override):
+        body = {
+            "trigger_id": "demo",
+            "commit_hash": SHA,
+            "action": action,
+            "folder_mode": "explicit",
+            "folders": [FOLDER],
+            "idempotency_key": "idempotent-" + action,
+        }
+        body.update(override)
+        return {
+            "routeKey": "POST /runs",
+            "body": json.dumps(body),
+            "requestContext": {"authorizer": {"iam": {"userArn": ROLE}}},
+        }
+
+    def hook(self, text):
+        self.comment_id += 1
+        actor = {"login": "ci-service"}
+        raw = json.dumps(
+            {
+                "action": "created",
+                "repository": {"full_name": self.settings["repo"]},
+                "issue": {"number": 7, "pull_request": {}},
+                "sender": actor,
+                "comment": {
+                    "id": self.comment_id,
+                    "user": actor,
+                    "body": text,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            }
+        ).encode()
+        signature = hmac.digest(b"s" * 32, raw, "sha256").hex()
+        return {
+            "routeKey": "POST /webhook",
+            "headers": {"X-Hub-Signature-256": "sha256=" + signature, "X-GitHub-Event": "issue_comment"},
+            "isBase64Encoded": True,
+            "body": base64.b64encode(raw).decode(),
+        }
+
+    def accept(self, event):
+        response = ingress.handler(event, None)
+        assert response["statusCode"] == 202, response
+        result = json.loads(response["body"])
+        assert result["run_id"] in self.outer
+        return result
+
+    def step(self, name, **extra):
+        return workflow.handler(dict(run_id=self.run_id, phase=name, **extra), None)
+
+    def run(self, command, expected="succeeded"):
+        event = self.hook(command) if isinstance(command, str) else command
+        self.run_id = self.accept(event)["run_id"]
+        prepared = self.step("prepare")
+        if prepared["wait"]:
+            self.now += prepared["wait"]
+        for folder in prepared["folders"]:
+            if self.step("submit", folder=folder)["pending"]:
+                assert self.step("poll", folder=folder) == {"pending": True}
+                self.engine(self.requests[-1])
+                assert self.step("poll", folder=folder) == {"pending": False}
+        self.step("finish")
+        run = self.db.get("run#" + self.run_id)
+        assert run["status"] == expected, run
+        self.row = self.db.get(run["pk"], folder_key(FOLDER))
+        return run
+
+    def token(self):
+        return json.loads(self.comments[-1].split("```json\n")[1].split("\n")[0])["confirm_token"]
+
+
+@pytest.fixture
+def host(monkeypatch, tmp_path):
+    for key, value in {
+        "AWS_DEFAULT_REGION": REGION,
+        "REGISTRATION": "secret",
+        "REGISTRY": "runs",
+        "WORKFLOW": "outer",
+        "PACKAGE_BUCKET": "packaging",
+        "DONE_BUCKET": "results",
+        "ENGINE_INIT": "init",
+        "PREVIEW_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:role/cf-preview",
+        "EXECUTE_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:role/cf-execute",
+        "ENGINE_CODEBUILD_STATE_MACHINE_ARN": "inner",
+        "OPENCI_CF_KMS_KEY": "kms",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with mock_aws():
+        yield Harness(monkeypatch, tmp_path)
+
+
+def test_api_and_pr_lifecycle(host):
+    h = host
+    first = h.run(h.api())
+    assert first["status_rank"] == 2 and first["expire_ttl"] - first["created_at"] == 90 * 86400
+    assert h.row["stack_id"] == ARN and h.row["plan"]["change_set_id"] == CHANGE
+    assert h.stack.called is None and not h.comments
+    assert h.accept(h.api()) == {"created": False, "run_id": first["run_id"]}
+    assert ingress.handler(h.api(commit_hash="f" * 40), None)["statusCode"] == 409
+    h.run("cf apply " + FOLDER, "failed")  # API plan has no PR provenance
+    plan = h.run("cf plan pipeline demo")
+    assert CHANGE in h.comments[-1]
+    intent = h.run("cf apply pipeline demo step 1")
+    token = h.token()
+    record = h.db.get("intent#" + token)
+    assert record["source_run_id"] == plan["run_id"] and record["used"] is False
+    assert record["pipeline_sha256"] == github.digest([[FOLDER]])
+    assert intent["pipeline_step"] == 1 and intent["command_comment_id"] == 3
+    confirmed = h.run("cf apply confirm " + token)
+    assert h.stack.called == "CREATE" and h.now >= 15
+    assert confirmed["step_index"] == 1 and "pipeline_step" not in confirmed
+    assert h.db.get("intent#" + token)["used"] is True
+    h.run("cf apply confirm " + token, "failed")
+    h.run(h.api("report"))
+    assert h.row["output_keys"] == ["URL"]
+    drift = h.run(h.api("drift"))
+    assert h.row["drift_detected"] is True and drift["drift_detected"] is True
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    h.run("cf apply confirm " + h.token())
+    assert h.stack.called == "UPDATE"
+    h.run("cf plan --destroy " + FOLDER)
+    assert h.row["plan"]["resources"] and h.stack.called == "UPDATE"
+    h.run("cf destroy " + FOLDER)
+    h.run("cf destroy confirm " + h.token())
+    assert h.stack.called == "DELETE" and h.now >= 90
+    assert h.row["stack_status"] == "DELETE_COMPLETE"
+    assert h.assumes.count(h.settings["roles"]["execute"]) == 3
+    listed = h.db.table.query(
+        IndexName="repo_created",
+        KeyConditionExpression="gsi1pk = :pk",
+        ExpressionAttributeValues={":pk": "repo#demo"},
+    )["Items"]
+    assert any(r["run_id"] == confirmed["run_id"] for r in listed)
+    exposed = str([h.db.table.scan(), h.comments, h.requests, h.result])
+    for secret in ("sensitive-output", "private", h.settings["webhook_secret"]):
+        assert secret not in exposed
+
+
+def test_ingress_refusals(host):
+    def status(event):
+        return ingress.handler(event, None)["statusCode"]
+
+    assert status(host.api("apply")) == 400
+    assert status(host.api(trigger_id="other")) == 403
+    assert status(host.api(folders=["../bad"])) == 400
+    assert status(host.api(folders=["unregistered"])) == 403
+    assert status(host.api(role_arn=ROLE)) == 400
+    assert status(dict(host.api(), requestContext={})) == 403
+    event = host.hook("cf plan " + FOLDER)
+    assert status(dict(event, body=base64.b64encode(b"{}").decode())) == 403
+    assert status(host.hook("cf plan x\ncf apply x")) == 400
+    assert status(host.hook("cf apply confirm arbitrary")) == 400
+    host.settings["operators"] = []
+    assert status(event) == 403
+    assert not host.outer
+
+
+def test_after_grace_head_recheck(host):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    token = h.token()
+    h.run_id = h.accept(h.hook("cf apply confirm " + token))["run_id"]
+    prepared = h.step("prepare")
+    assert prepared["wait"] >= 15
+    h.now += prepared["wait"]
+    h.head = "b" * 40
+    assert not h.step("submit", folder=FOLDER)["pending"]
+    h.step("finish")
+    assert h.db.get("run#" + h.run_id)["status"] == "failed"
+    assert h.db.get("intent#" + token)["used"] is True
+    assert h.stack.called is None
+
+
+def test_gates(host):
+    h = host
+    h.run("cf plan pipeline demo")
+    h.approved = False
+    h.run("cf apply pipeline demo", "failed")
+    h.approved = True
+    h.settings["enable_apply"] = False
+    h.run("cf apply pipeline demo", "failed")
+    h.settings["enable_apply"] = True
+    h.run("cf apply pipeline demo")
+    token = h.token()
+    h.run("cf destroy confirm " + token, "failed")
+    h.data["parameters"] = {"Message": "different"}
+    h.run("cf apply confirm " + token, "failed")
+    h.data = DATA.copy()
+    h.now += 610
+    h.run("cf apply confirm " + token, "failed")
+    assert not h.db.get("intent#" + token)["used"]
+
+
+def test_bad_ack(host):
+    host.invalid_ack = True
+    host.run(host.api(), "infrastructure_error")
+    assert "stack_id" not in host.row
+    assert host.db.get("stack#" + host.target["identity"])["owner"] == host.run_id
+
+
+def test_corrupt_proof(host):
+    h = host
+    h.run(h.api())
+    step = h.result["steps"][0]
+    for bad in [
+        {"trigger_id": "other"},
+        {"status": "failed"},
+        {"error": "leak"},
+        {"steps": []},
+        {"steps": [dict(step, exit_code=1)]},
+        {"steps": [dict(step, output=step["output"] * 2)]},
+        {"steps": [dict(step, output=step["output"].replace(ACCOUNT, "111111111111"))]},
+    ]:
+        with pytest.raises((Failure, ValueError)):
+            transport.proof(h.row, dict(h.result, **bad))
+
+
+def test_two_checkpoint_pipeline_and_reverse_delete(host):
+    h = host
+    h.settings["targets"]["other"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/other")
+    h.pipeline = {"steps": [{"parallel": [{"folder": FOLDER}, {"folder": "other"}]}]}
+    for action, command, first, second, terminal in [
+        ("apply", "cf plan pipeline demo", h.stack, h.second, "CREATE"),
+        ("destroy", "cf plan --destroy pipeline demo", h.second, h.stack, "DELETE"),
+    ]:
+        h.run(command)
+        h.run(f"cf {action} pipeline demo step 2", "failed")
+        h.run(f"cf {action} pipeline demo step 1")
+        h.run(f"cf {action} confirm " + h.token())
+        assert first.called == terminal and second.called != terminal
+        h.run(f"cf {action} pipeline demo step 2", "failed")
+        h.now += 2
+        h.run(command)
+        h.run(f"cf {action} pipeline demo step 2")
+        h.run(f"cf {action} confirm " + h.token())
+        assert second.called == terminal
+
+
+def test_partial_create_and_failed_engine(host):
+    h = host
+    h.run(h.api())
+    marker = h.result["steps"][0]
+    preview = marker["output"].splitlines()[0]
+    raw = dict(
+        h.result, status="failed", steps=[dict(marker, status="failed", output=preview, exit_code=1)]
+    )
+    assert transport.proof(h.row, raw) == {
+        "status": "failed",
+        "stack_id": ARN,
+        "install_unconfirmed": True,
+    }
+    assert transport.proof(h.row, dict(raw, steps=[], error="error")) == {"status": "failed"}
+    with pytest.raises(Failure):
+        transport.proof(h.row, dict(raw, steps=[dict(raw["steps"][0], output=preview + "\n" + preview)]))
+
+
+def test_unregistered_stack_and_wrong_account(host):
+    h = host
+    h.data["cloudformation_stack_id"] = ARN
+    h.run(h.api(), "failed")
+    assert not h.assumes
+    h.data = DATA.copy()
+    h.account = "111111111111"
+    h.run("cf plan " + FOLDER, "infrastructure_error")
+    assert not h.requests
+
+
+def test_supersession_and_target_lock(host):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    old = h.token()
+    h.run("cf apply " + FOLDER)
+    fresh = h.token()
+    h.run("cf apply confirm " + old, "failed")
+    h.run_id = h.accept(h.hook("cf apply confirm " + fresh))["run_id"]
+    assert h.step("prepare")["wait"] >= 15
+    owner = h.run_id
+    h.run("cf plan " + FOLDER, "failed")
+    assert h.db.get("stack#" + h.target["identity"])["owner"] == owner
+    assert h.stack.called is None
+
+
+def test_lambda_lane_and_replay(host):
+    h = host
+    h.data["timeout"] = 600
+    event = h.hook("cf plan " + FOLDER)
+    run = h.run(event)
+    assert h.requests[-1]["execution_target"] == "lambda"
+    assert h.accept(event) == {"created": False, "run_id": run["run_id"]}
+
+
+def test_unsafe_inputs(host):
+    h = host
+    h.data.pop("template_body")
+    h.data["template"] = "../runner.py"
+    h.run("cf plan " + FOLDER, "failed")
+    assert not h.assumes
+    with pytest.raises(Failure):
+        github.command("cf plan pipeline ../unsafe")
+
+
+def test_engine_pythonpath(host):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    h.run("cf apply confirm " + h.token())
+    clean = h.tmp / "clean"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(clean)
+    for request in h.requests:
+        (command,) = json.loads(base64.b64decode(request["commands_b64"]))
+        env = next(
+            env
+            for env in h.keys.values()
+            if json.loads(env["OPENCI_CF_JOB"])["execution_id"] == request["trigger_id"]
+        )
+        result = subprocess.run(
+            shlex.split(command),
+            cwd=h.tmp / request["trigger_id"],
+            check=False,
+            env={
+                "PATH": str(clean / "bin"),
+                "PYTHONPATH": str(Path(boto3.__file__).parent.parent),
+                "OPENCI_CF_JOB": env["OPENCI_CF_JOB"],
+            },
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 1 and not result.stderr, result.stderr
+        assert result.stdout.startswith("CONFIG0_CLOUDFORMATION_RESULT=")
+        assert json.loads(result.stdout.split("=", 1)[1])["success"] is False
+
+
+def two_targets(h):
+    h.settings["targets"]["other"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/other")
+    h.pipeline = {"steps": [{"folder": FOLDER}, {"folder": "other"}]}
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 1")
+
+
+def test_no_credit_on_terminal_write_failure(host, monkeypatch):
+    h = host
+    two_targets(h)
+    put = Registry.put
+
+    def fault(db, row, **kwargs):
+        if row.get("confirm") and row.get("status") == "succeeded":
+            raise RuntimeError("terminal write failed")
+        put(db, row, **kwargs)
+
+    monkeypatch.setattr(Registry, "put", fault)
+    with pytest.raises(RuntimeError):
+        h.run("cf apply confirm " + h.token())
+    h.step("abort")
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    h.now += 2
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2", "failed")
+    h.run("cf apply pipeline demo step 1")
+
+
+def test_replaced_predecessor_invalidates_suffix(host):
+    h = host
+    two_targets(h)
+    h.run("cf apply confirm " + h.token())
+    h.run("cf plan --destroy " + FOLDER)
+    h.run("cf destroy " + FOLDER)
+    h.run("cf destroy confirm " + h.token())
+    h.stack = FakeStack()
+    h.stack.arn = ARN + "-new"
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2", "failed")
+    h.run("cf apply pipeline demo step 1")
+    h.run("cf apply confirm " + h.token())
+    h.now += 2
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2")
+    h.run("cf apply confirm " + h.token())
+    assert h.second.called == "CREATE"
+
+
+def test_expired_predecessor_before_replan_requires_restart(host):
+    h = host
+    two_targets(h)
+    prior = h.run("cf apply confirm " + h.token())
+    h.now += 90 * 86400 + 120
+    for key in ("meta", folder_key(FOLDER)):
+        assert h.db.get(prior["pk"], key)["expire_ttl"] < workflow.time.time()
+
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2", "failed")
+    assert h.second.called is None
+    h.run("cf apply pipeline demo step 1")
+    replacement = h.run("cf apply confirm " + h.token())
+    h.now += 2
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2")
+    completed = h.run("cf apply confirm " + h.token())
+    assert completed["predecessors"] == [replacement["run_id"]]
+    assert h.second.called == "CREATE"
+
+
+@pytest.mark.parametrize("key", ["meta", folder_key(FOLDER)], ids=["run", "folder"])
+@pytest.mark.parametrize("during_grace", [False, True], ids=["at-consumption", "after-grace"])
+def test_predecessor_expiry_blocks_confirmation(host, key, during_grace):
+    h = host
+    two_targets(h)
+    prior = h.run("cf apply confirm " + h.token())
+    # Normally the run expires first. Isolate the folder deadline as well.
+    deadline = prior["expire_ttl"]
+    if key != "meta":
+        deadline -= 60
+        h.db.table.update_item(
+            Key={"pk": prior["pk"], "sk": key},
+            UpdateExpression="SET expire_ttl = :deadline",
+            ExpressionAttributeValues={":deadline": deadline},
+        )
+    h.now += deadline - int(workflow.time.time()) - 8
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2")
+    token = h.token()
+    requests = len(h.requests)
+    if not during_grace:
+        h.now += 8
+    h.run("cf apply confirm " + token, "failed")
+    assert h.db.get(prior["pk"], key)["expire_ttl"] <= workflow.time.time()
+    intent = h.db.get("intent#" + token)
+    assert intent["expires_at"] > workflow.time.time()
+    assert intent["used"] is during_grace
+    assert len(h.requests) == requests
+    assert h.second.called is None
+
+
+@pytest.mark.parametrize("ttl", [None, "9999999999", Decimal("9999999999.5")])
+def test_invalid_predecessor_retention_denies_intent(host, ttl):
+    h = host
+    two_targets(h)
+    prior = h.run("cf apply confirm " + h.token())
+    if ttl is None:
+        del prior["expire_ttl"]
+    else:
+        prior["expire_ttl"] = ttl
+    h.db.table.put_item(Item=prior)
+    h.now += 2
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2", "failed")
+
+
+def test_restart_completed_pipeline(host):
+    h = host
+    for plan, verb in [("plan", "apply"), ("plan --destroy", "destroy"), ("plan", "apply")]:
+        h.run(f"cf {plan} pipeline demo")
+        h.run(f"cf {verb} pipeline demo")
+        h.run(f"cf {verb} confirm " + h.token())
+        if verb == "destroy":
+            h.stack = FakeStack()
+            h.stack.arn = ARN + "-new"
+
+
+@pytest.mark.parametrize("error", ["sts", "refusal", "denied"])
+def test_known_undispatched_releases(host, error, monkeypatch):
+    h = host
+    with monkeypatch.context() as patch:
+        if error == "sts":
+            patch.setattr(h, "account", "999999999999")
+        elif error == "refusal":
+            patch.setattr(h, "ack", {"status": "error", "errors": ["bucket not allowed"]})
+        else:
+
+            def denied(**kwargs):
+                raise ClientError(
+                    {
+                        "Error": {"Code": "AccessDeniedException", "Message": "denied"},
+                        "ResponseMetadata": {"HTTPStatusCode": 403, "RetryAttempts": 0},
+                    },
+                    "Invoke",
+                )
+
+            patch.setattr(h, "invoke", denied)
+        h.run(h.api(), "infrastructure_error")
+    assert "owner" not in h.db.get("stack#" + h.target["identity"])
+    h.run("cf plan " + FOLDER)
+
+
+@pytest.mark.parametrize(
+    "ack",
+    [
+        {"status": "error", "error": "dispatch failed"},
+        {"status": "error", "errors": []},
+        {"status": "error", "errors": ["bad"], "extra": 1},
+    ],
+)
+def test_uncertain_ack_locks(host, ack):
+    host.ack = ack
+    host.run(host.api(), "infrastructure_error")
+    assert host.db.get("stack#" + host.target["identity"])["owner"] == host.run_id
+
+
+def terminal_event(run_id, status="ABORTED"):
+    prefix = f"arn:aws:states:{REGION}:{ACCOUNT}"
+    return {
+        "source": "aws.states",
+        "detail-type": "Step Functions Execution Status Change",
+        "detail": {
+            "stateMachineArn": prefix + ":stateMachine:outer",
+            "executionArn": prefix + ":execution:outer:" + run_id,
+            "name": run_id,
+            "status": status,
+        },
+    }
+
+
+@pytest.mark.parametrize("status", ["ABORTED", "TIMED_OUT", "FAILED"])
+def test_terminal_during_grace(host, status, monkeypatch):
+    h = host
+    two_targets(h)
+    h.run_id = h.accept(h.hook("cf apply confirm " + h.token()))["run_id"]
+    assert h.step("prepare")["wait"] >= 15
+    event = terminal_event(h.run_id, status)
+    monkeypatch.setenv("WORKFLOW", event["detail"]["stateMachineArn"])
+    for _ in range(2):
+        workflow.finalize_event(event, None)
+    monkeypatch.setenv("WORKFLOW", "outer")
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    h.run("cf plan pipeline demo")
+
+
+def test_replan_after_consumed_create(host, monkeypatch):
+    h = host
+    h.data["output_keys"] = ["Missing"]
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    h.runner_exit = 1
+    h.run("cf apply confirm " + h.token(), "failed")
+    assert h.stack.status == "CREATE_COMPLETE"
+    assert h.db.get("stack#" + h.target["identity"])["install_unconfirmed"]
+    h.runner_exit = 0
+    h.data["output_keys"] = ["URL"]
+    monkeypatch.setattr(sys.modules[__name__], "CHANGE", CHANGE + "-fresh")
+    h.run("cf plan " + FOLDER)
+    assert h.row["operation"] == "UPDATE" and h.row["stack_id"] == ARN
+    assert "pending" not in h.db.get("stack#" + h.target["identity"])
+    h.run("cf apply " + FOLDER)
+    h.run("cf apply confirm " + h.token())
+    assert h.stack.called == "UPDATE"
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_expiry_at_consumption(host, action):
+    h = host
+    if action == "apply":
+        h.run("cf plan " + FOLDER)
+    if action == "destroy":
+        h.target["stack_id"] = ARN
+        h.stack.status = "CREATE_COMPLETE"
+        h.run("cf plan --destroy " + FOLDER)
+    h.run(f"cf {action} " + FOLDER)
+    h.now += 590
+    h.run(f"cf {action} confirm " + h.token())
+    assert h.stack.called
+
+
+def test_lane_swap(host):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    roles = h.settings["roles"]
+    roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
+    h.run(h.api("report"), "infrastructure_error")
+    assert not h.assumes
+
+
+def test_late_submit_cannot_cross_abort(host, monkeypatch):
+    h = host
+    h.run_id = h.accept(h.api())["run_id"]
+    h.step("prepare")
+
+    def interrupted(job, env):
+        h.step("abort")
+        return b"sealed"
+
+    monkeypatch.setattr(transport, "package", interrupted)
+    assert not h.step("submit", folder=FOLDER)["pending"]
+    assert not h.requests
+    assert "owner" not in h.db.get("stack#" + h.target["identity"])
+
+
+def test_no_late_locks_after_abort(host):
+    h = host
+    h.run_id = h.accept(h.api())["run_id"]
+    h.step("prepare")
+    stale = h.db.get("run#" + h.run_id)
+    h.step("abort")
+    with pytest.raises(ClientError, match="TransactionCanceledException"):
+        h.db.lock(stale, h.target["identity"])
+
+
+def test_terminal_event_rejects_other_workflows_and_preserves_pending(host, monkeypatch):
+    h = host
+    h.run_id = h.accept(h.api())["run_id"]
+    h.step("prepare")
+    assert h.step("submit", folder=FOLDER)["pending"]
+    event = terminal_event(h.run_id)
+    monkeypatch.setenv("WORKFLOW", event["detail"]["stateMachineArn"])
+    wrong = {**event, "detail": {**event["detail"], "name": "1" * 64}}
+    with pytest.raises(Failure):
+        workflow.finalize_event(wrong, None)
+    workflow.finalize_event(event, None)
+    assert h.db.get("stack#" + h.target["identity"])["owner"] == h.run_id
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+
+
+@pytest.mark.parametrize(
+    "code,attempts,locked",
+    [
+        ("AccessDeniedException", 0, False),
+        ("AccessDeniedException", 1, True),
+        ("ExecutionAlreadyExists", 0, True),
+        ("StateMachineDoesNotExist", 0, False),
+    ],
+)
+def test_codebuild_rejections(host, monkeypatch, code, attempts, locked):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    h.run_id = h.accept(h.hook("cf apply confirm " + h.token()))["run_id"]
+    h.now += h.step("prepare")["wait"]
+
+    def denied(**kwargs):
+        raise ClientError(
+            {
+                "Error": {"Code": code, "Message": "private"},
+                "ResponseMetadata": {"HTTPStatusCode": 400, "RetryAttempts": attempts},
+            },
+            "StartExecution",
+        )
+
+    monkeypatch.setattr(h, "start", denied)
+    h.step("submit", folder=FOLDER)
+    h.step("finish")
+    assert ("owner" in h.db.get("stack#" + h.target["identity"])) is locked
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+
+
+def test_template_routes_workflow_failures_and_roles():
+    import yaml
+
+    class TemplateLoader(yaml.SafeLoader):
+        pass
+
+    TemplateLoader.add_multi_constructor(
+        "!", lambda loader, tag, node: {tag: loader.construct_scalar(node)}
+    )
+    resources = yaml.load(Path("infra/hosted.yaml").read_text(), TemplateLoader)["Resources"]
+    controller = resources["Controller"]["Properties"]["Environment"]["Variables"]
+    assert controller["PREVIEW_ROLE_ARN"] == {"Ref": "PreviewRoleArn"}
+    assert controller["EXECUTE_ROLE_ARN"] == {"Ref": "ExecuteRoleArn"}
+    rule = resources["TerminalEvents"]["Properties"]
+    assert rule["EventPattern"]["detail"] == {
+        "status": ["ABORTED", "TIMED_OUT", "FAILED"],
+        "stateMachineArn": [{"Ref": "Workflow"}],
+    }
+    assert rule["Targets"][0]["Arn"] == {"GetAtt": "Finalizer.Arn"}
+    finalizer = resources["Finalizer"]["Properties"]
+    assert finalizer["Handler"] == "openci_cf.hosted.workflow.finalize_event"
+    assert finalizer["Environment"]["Variables"]["WORKFLOW"] == {"Ref": "Workflow"}
+    permission = resources["FinalizerPermission"]["Properties"]
+    assert permission["Principal"] == "events.amazonaws.com"
+    assert permission["SourceArn"] == {"GetAtt": "TerminalEvents.Arn"}
