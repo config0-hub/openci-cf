@@ -109,6 +109,12 @@ def submit(store, run):
     response = client.invoke(
         FunctionName=function, InvocationType="RequestResponse", Payload=json.dumps(payload).encode()
     )
+    validate_ack(response, trigger)
+    store.save(run, "submitted")
+    return run
+
+
+def validate_ack(response, trigger):
     cf.require(
         response["StatusCode"] == 200 and not response.get("FunctionError"), "Engine invocation failed"
     )
@@ -125,8 +131,6 @@ def submit(store, run):
     ):
         raise ResourceRefused("Engine refused package resources before dispatch")
     cf.require(ack["status"] == "ok" and ack["trigger_id"] == trigger, "Invalid engine acknowledgement")
-    store.save(run, "submitted")
-    return run
 
 
 def validate_result(raw, trigger):

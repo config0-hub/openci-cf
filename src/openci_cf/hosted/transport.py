@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 from botocore.session import get_session
 
 from .. import cloudformation as cf
-from ..engine import seal, validate_result, validate_timeout
+from ..engine import ResourceRefused, seal, validate_ack, validate_result, validate_timeout
 from . import runner
 
 MUTATIONS = ("apply", "destroy")
@@ -24,6 +24,10 @@ MUTATIONS = ("apply", "destroy")
 def credentials(settings, job, timeout):
     account = job["account"]
     read, write = (settings["roles"][lane] for lane in ("preview", "execute"))
+    cf.require(
+        (read, write) == (os.environ["PREVIEW_ROLE_ARN"], os.environ["EXECUTE_ROLE_ARN"]),
+        "Deployment role mismatch",
+    )
     for arn in (read, write):
         cf.require(
             re.fullmatch(f"arn:aws:iam::{account}:role/[A-Za-z0-9+=,.@_/-]+", arn), "Role mismatch"
@@ -68,7 +72,34 @@ def package(job, env):
     return buf.getvalue()
 
 
-def dispatch(settings, job, timeout):
+def send(before_send, call, **kwargs):
+    # Only explicit, first-attempt service refusals prove no invocation.
+    before_send()
+    try:
+        return call(**kwargs)
+    except ClientError as exc:
+        metadata = exc.response.get("ResponseMetadata", {})
+        code = exc.response["Error"]["Code"]
+        if (
+            metadata.get("RetryAttempts") == 0
+            and 400 <= metadata.get("HTTPStatusCode", 0) < 500
+            and code
+            in {
+                "AccessDenied",
+                "AccessDeniedException",
+                "ResourceNotFoundException",
+                "TooManyRequestsException",
+                "InvalidArn",
+                "InvalidExecutionInput",
+                "StateMachineDoesNotExist",
+                "ExecutionLimitExceeded",
+            }
+        ):
+            raise ResourceRefused("Submission rejected") from None
+        raise
+
+
+def dispatch(settings, job, timeout, before_send):
     trigger = job["execution_id"]
     bucket = os.environ["PACKAGE_BUCKET"]
     key = f"{trigger}.zip"
@@ -83,7 +114,7 @@ def dispatch(settings, job, timeout):
         s3_package_uri=f"s3://{bucket}/{key}",
         sops_type="kms",
         sops_path="",
-        commands_b64=base64.b64encode(b'["python3 -E -s runner.py"]').decode(),
+        commands_b64=base64.b64encode(b'["python3 -s runner.py"]').decode(),
         done_endpoint=f"s3://{os.environ['DONE_BUCKET']}/{trigger}/done",
         execution_target="codebuild" if mutation or timeout > 800 else "lambda",
         timeout_seconds=timeout,
@@ -98,7 +129,10 @@ def dispatch(settings, job, timeout):
             build_timeout_minutes=math.ceil(timeout / 60) + 3,
             sfn_timeout_seconds=timeout + 600,
         )
-        response = boto3.client("stepfunctions").start_execution(
+        client = boto3.client("stepfunctions", config=Config(retries={"total_max_attempts": 1}))
+        response = send(
+            before_send,
+            client.start_execution,
             stateMachineArn=os.environ["ENGINE_CODEBUILD_STATE_MACHINE_ARN"],
             name=trigger,
             input=json.dumps(fields),
@@ -106,16 +140,14 @@ def dispatch(settings, job, timeout):
         cf.require(response.get("executionArn"), "Missing acknowledgement")
         return {"engine_execution_arn": response["executionArn"]}
     client = boto3.client("lambda", config=Config(retries={"total_max_attempts": 1}))
-    response = client.invoke(
+    response = send(
+        before_send,
+        client.invoke,
         FunctionName=os.environ["ENGINE_INIT"],
         InvocationType="RequestResponse",
         Payload=json.dumps(payload).encode(),
     )
-    cf.require(
-        response["StatusCode"] == 200 and not response.get("FunctionError"), "Engine rejected request"
-    )
-    ack = json.loads(response["Payload"].read())
-    cf.require(ack["trigger_id"] == trigger and ack["status"] == "ok", "Wrong acknowledgement")
+    validate_ack(response, trigger)
     return {}
 
 
@@ -147,6 +179,10 @@ def proof(row, raw):
                 arn = marker["stack_id"]
                 cf.validate_identity(row["account"], row["region"], row["name"], arn)
                 cf.change_identity(marker["change_set_id"], row["region"], row["account"])
+                # A consumed pending CREATE can yield a failed UPDATE preview.
+                # Its already-recorded stack requires no new identity evidence.
+                if row["action"] == "plan" and row.get("approved") and marker["operation"] == "UPDATE":
+                    return evidence
                 cf.require(
                     arn
                     and marker["success"] is False
@@ -182,6 +218,15 @@ def proof(row, raw):
     for prefix, line in zip(prefixes, lines):
         cf.require(line.startswith(prefix), "Missing marker")
         marker = json.loads(line[len(prefix) :])
+        if (
+            prefix == cf.PREVIEW
+            and action == "plan"
+            and op == "CREATE"
+            and row.get("approved")
+            and row["arn"] == row["approved"]["stack_id"]
+            and marker["operation"] == "UPDATE"
+        ):
+            op = "UPDATE"
         cf.require(
             marker["success"] is (prefix == cf.RESULT)
             and "error" not in marker
@@ -288,7 +333,12 @@ def proof(row, raw):
                 ),
                 "Invalid inventory",
             )
-        cf.require(not row.get("approved") or row["approved"] == plan, "Changed preview")
+        if row.get("approved"):
+            if op == "UPDATE":
+                cf.require(change_id != row["approved"]["change_set_id"], "Consumed change set")
+                evidence["operation"] = "UPDATE"
+            else:
+                cf.require(row["reuse_allowed"] and row["approved"] == plan, "Changed preview")
         evidence.update(plan=plan)
     elif action == "apply":
         approved = row["approved"]

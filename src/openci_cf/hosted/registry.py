@@ -15,6 +15,7 @@ from .github import digest
 
 STATUS_RANK = {
     "accepted": 0,
+    "preparing": 1,
     "submitting": 1,
     "running": 1,
     "succeeded": 2,
@@ -40,7 +41,7 @@ class Registry:
         # No fractional values are written to the registry.
         return json.loads(json.dumps(item, default=int))
 
-    def put(self, row):
+    def put(self, row, *, consume=False, lock_run=None):
         revision = row.get("revision", 0)
         condition = {"ConditionExpression": "attribute_not_exists(pk)"}
         if revision:
@@ -49,6 +50,10 @@ class Registry:
                 ExpressionAttributeValues={":expected": revision},
             )
         now = int(time.time())
+        if consume:
+            condition["ConditionExpression"] += " AND #used = :unused AND expires_at > :now"
+            condition["ExpressionAttributeNames"] = {"#used": "used"}
+            condition["ExpressionAttributeValues"].update({":unused": False, ":now": now})
         if "status" in row:
             row["status_rank"] = STATUS_RANK[row["status"]]
         if row["pk"].startswith(("run#", "intent#")):
@@ -56,7 +61,28 @@ class Registry:
             row.setdefault("expire_ttl", row["created_at"] + 90 * 86400)
         update = dict(row, revision=revision + 1, updated_at=now)
         try:
-            self.table.put_item(Item=update, **condition)
+            if lock_run:
+                # A stopped Prepare invocation may keep running after EventBridge
+                # closes the run. Fence every new lock against that terminal write.
+                self.table.meta.client.transact_write_items(
+                    TransactItems=[
+                        {
+                            "ConditionCheck": {
+                                "TableName": self.table.name,
+                                "Key": {"pk": lock_run["pk"], "sk": "meta"},
+                                "ConditionExpression": "revision = :revision AND #status = :running",
+                                "ExpressionAttributeNames": {"#status": "status"},
+                                "ExpressionAttributeValues": {
+                                    ":revision": lock_run["revision"],
+                                    ":running": "running",
+                                },
+                            }
+                        },
+                        {"Put": {"TableName": self.table.name, "Item": update, **condition}},
+                    ]
+                )
+            else:
+                self.table.put_item(Item=update, **condition)
         except ClientError as exc:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 raise Conflict from None
@@ -96,7 +122,7 @@ class Registry:
         target = self.get(pk) or dict(pk=pk, sk="meta")
         require("owner" not in target, "Target busy")
         target.update(owner=run["run_id"])
-        self.put(target)
+        self.put(target, lock_run=run)
         return target
 
     def owned(self, run, identity):

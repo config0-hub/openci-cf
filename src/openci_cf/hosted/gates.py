@@ -25,10 +25,8 @@ def binding(run):
 def token_record(db, run):
     intent = db.get("intent#" + run["confirm"])
     require(
-        intent
-        and all(intent[k] == v for k, v in binding(run).items())
-        and intent["expires_at"] > time.time(),
-        "Wrong or expired token",
+        intent and all(intent[k] == v for k, v in binding(run).items()),
+        "Wrong token",
     )
     issuer = db.get("run#" + intent["intent_run_id"])
     require(
@@ -58,10 +56,40 @@ def selection(git, run, intent=None):
     return names, checkpoint
 
 
-def checkpoint_key(run):
-    return "checkpoint#" + digest(
-        [binding(run), run["checkpoint"]["pipeline"], run["checkpoint"]["pipeline_sha256"]]
-    )
+def predecessors(db, run, source, configs, targets, index):
+    """Rebuild credit from each target's latest mutation and its terminal confirmation."""
+    prefix = []
+    for position, name in enumerate(run["selection"][:index], 1):
+        target = targets[name]
+        previous_id = target.get("mutation_run_id")
+        previous = db.get("run#" + previous_id) if previous_id else None
+        expected = {**run["checkpoint"], "step_index": position}
+        require(
+            previous
+            and previous["status"] == "succeeded"
+            and "confirm" in previous
+            and previous["run_id"] == previous_id
+            and binding(previous) == binding(run)
+            and previous["checkpoint"] == expected
+            and previous["jobs"] == [name]
+            and previous["predecessors"] == prefix
+            and previous["updated_at"] < source["created_at"],
+            "Replan after current checkpoints",
+        )
+        row = db.get(previous["pk"], folder_key(name))
+        require(
+            row
+            and row["status"] == "succeeded"
+            and row["pin"] == configs[name]["pin"]
+            and row["stack_id"] == target["arn"]
+            and row["identity"] == configs[name]["identity"]
+            and target.get("deleted") is (run["action"] == "destroy")
+            and not target.get("install_unconfirmed")
+            and "pending" not in target,
+            "Predecessor changed",
+        )
+        prefix.append(previous_id)
+    return prefix
 
 
 def checked_plan(db, git, run, configs, targets):
@@ -93,12 +121,7 @@ def checked_plan(db, git, run, configs, targets):
             and source["checkpoint"]["pipeline_sha256"] == checkpoint["pipeline_sha256"],
             "Partial plan",
         )
-        prior = db.get(checkpoint_key(run))
-        require(
-            (prior or {}).get("completed", 0) == index
-            and (not prior or source["created_at"] > prior["updated_at"]),
-            "Replan after prior checkpoint",
-        )
+        run["predecessors"] = predecessors(db, run, source, configs, targets, index)
     pins = {}
     for name in names:
         target = targets[name]
@@ -117,7 +140,13 @@ def checked_plan(db, git, run, configs, targets):
                 cfg[action] is True and settings["targets"][name].get(action) is True, "Folder blocked"
             )
         pins[name] = digest([row["pin"], row["operation"], row["plan"]])
-    return dict(source_run_id=source_id, folders=[folder], pins=pins, **checkpoint)
+    return dict(
+        source_run_id=source_id,
+        folders=[folder],
+        pins=pins,
+        predecessors=run.get("predecessors", []),
+        **checkpoint,
+    )
 
 
 def issue(db, git, run, checked, target):
@@ -164,7 +193,7 @@ def authorize(db, run, intent, checked, target, consume):
         intent.update(
             used=True, consumer=run["run_id"], ready_at=int(time.time()) + GRACE[run["action"]] + 1
         )
-        db.put(intent)
+        db.put(intent, consume=True)
     else:
         require(
             intent["used"] is True

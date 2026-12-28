@@ -40,14 +40,19 @@ def run(job):
         cf.validate_keys(keys)
         if action == "plan":
             cf.require(operation in ("CREATE", "UPDATE"), "Wrong plan")
-            if job.get("plan"):
+            before = stack.describe() if job.get("plan") else None
+            if before and before["StackStatus"] == "REVIEW_IN_PROGRESS":
+                cf.require(job["reuse_allowed"], "Pending CREATE inputs changed")
                 plan = job["plan"]
                 result.update(change_set_id=plan["change_set_id"])
                 cf.emit(cf.PREVIEW, result)
                 stack.recheck(plan)
             else:
+                if before:
+                    cf.require(before["StackStatus"] in cf.STABLE, "Pending stack not stable")
+                    stack.operation = result["operation"] = "UPDATE"
                 cf.validate_inputs(*job["inputs"], keys)
-                plan = stack.preview(*job["inputs"], lambda row: cf.emit(cf.PREVIEW, row))
+                plan = stack.preview(*job["inputs"], lambda row: cf.emit(cf.PREVIEW, row), before=before)
             result.update(
                 success=True, plan=plan, status="UNCHANGED" if plan["no_change"] else "AVAILABLE"
             )

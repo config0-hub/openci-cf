@@ -1,10 +1,13 @@
 """Step Functions tasks. Only run IDs, folder names and wait times enter workflow history."""
 
 import json
+import os
+import re
 import time
 import uuid
 
 from ..cloudformation import Failure, require, validate_identity
+from ..engine import ResourceRefused
 from . import gates, transport
 from .github import GitHub
 from .registry import Registry, folder_key, registration
@@ -80,7 +83,6 @@ def identity(git, folder, cfg, target, action):
         return "CREATE", None, None
     require(arn, "No stack recorded")
     if action == "plan" and "pending" in target:
-        require(target["artifact_pin"] == cfg["artifact_pin"], "Pending CREATE inputs changed")
         return "CREATE", arn, target["pending"]
     operation = {"plan": "UPDATE", "plan_destroy": "DELETE", "report": "REPORT", "drift": "DRIFT"}[
         action
@@ -98,6 +100,7 @@ def submit(db, git, run, folder):
         operation, arn, approved = source["operation"], source["stack_id"], source["plan"]
         target.pop("intent_id")
         target.pop("last_plan")
+        target.pop("mutation_run_id", None)
     else:
         verify(git, run)
         cfg = resolve(git, run, folder)
@@ -121,16 +124,24 @@ def submit(db, git, run, folder):
         sk=folder_key(folder),
         folder=folder,
         identity=cfg["identity"],
-        status="submitting",
+        status="preparing",
+        dispatch_possible=False,
         submitted_at=now,
         artifact_pin=cfg["artifact_pin"],
     )
     if approved:
         job["plan"] = row["approved"] = approved
-    elif action == "plan":
+    if action == "plan":
+        if approved:
+            row["reuse_allowed"] = job["reuse_allowed"] = target["artifact_pin"] == cfg["artifact_pin"]
         job["inputs"] = cfg["inputs"]
     db.put(row)
-    ack = transport.dispatch(git.settings, job, cfg["timeout"])
+
+    def before_send():
+        row.update(status="submitting", dispatch_possible=True)
+        db.put(row)
+
+    ack = transport.dispatch(git.settings, job, cfg["timeout"], before_send)
     row.update(status="running", **ack)
     db.put(row)
     return {"pending": True}
@@ -151,7 +162,11 @@ def poll(db, run, folder):
         row.update(evidence)
         db.put(row)
         return {"pending": False}
-    if action == "plan" and row["operation"] == "CREATE":
+    if evidence.get("operation") == "UPDATE":
+        row.pop("approved", None)
+        target.pop("pending", None)
+        target.pop("artifact_pin", None)
+    elif action == "plan" and row["operation"] == "CREATE":
         target.update(
             arn=evidence["stack_id"],
             pending=evidence["plan"],
@@ -161,7 +176,7 @@ def poll(db, run, folder):
     if action in gates.GRACE:
         target.pop("pending", None)
         target.pop("install_unconfirmed", None)
-        target.update(deleted=action == "destroy")
+        target.update(deleted=action == "destroy", mutation_run_id=run["run_id"])
     db.put(target)
     row.update(status="succeeded", **evidence)
     db.put(row)
@@ -182,7 +197,7 @@ def summary(run, rows):
 
 def finish(db, git, run, failure=None):
     if run["status"] in TERMINAL:
-        return {}
+        return release(db, run)
     rows = []
     for folder in run.get("jobs", []):
         row = db.get(run["pk"], folder_key(folder))
@@ -202,10 +217,6 @@ def finish(db, git, run, failure=None):
             run["drift_detected"] = False
     if "confirm" in run and run["status"] == "succeeded" and run["checkpoint"]:
         run.update(run["checkpoint"])
-        key = gates.checkpoint_key(run)
-        progress = db.get(key) or dict(pk=key, sk="meta")
-        progress.update(completed=run["step_index"], run_id=run["run_id"])
-        db.put(progress)
     if (
         git
         and git.repo == run["repo_name"]
@@ -218,19 +229,25 @@ def finish(db, git, run, failure=None):
             run["notification_failed"] = True
             if run["action"] in ("plan", "plan_destroy"):
                 run["status"] = "failed"
+    db.put(run)
+    return release(db, run)
+
+
+def release(db, run):
     # Hold an ambiguous submission until operator reconciliation. Never unlock a different owner.
     for name, identity_value in run.get("identities", {}).items():
         target = db.get("stack#" + identity_value)
         if not target or target.get("owner") != run["run_id"]:
             continue
-        if any(
-            r["folder"] == name and r.get("execution_id") and r["status"] == "infrastructure_error"
-            for r in rows
+        row = db.get(run["pk"], folder_key(name))
+        if (
+            row
+            and row.get("dispatch_possible", bool(row.get("execution_id")))
+            and row["status"] not in ("succeeded", "failed")
         ):
             continue
         del target["owner"]
         db.put(target)
-    db.put(run)
     return {}
 
 
@@ -238,6 +255,8 @@ def task(event):
     db = Registry()
     run = db.get("run#" + event["run_id"])
     phase = event["phase"]
+    if run["status"] in TERMINAL:
+        return release(db, run)
     git = None
     try:
         if phase == "abort":
@@ -264,6 +283,8 @@ def task(event):
         row = db.get(run["pk"], folder_key(event["folder"])) or dict(
             pk=run["pk"], sk=folder_key(event["folder"]), folder=event["folder"]
         )
+        if isinstance(exc, ResourceRefused):
+            row["dispatch_possible"] = False
         row["failure_stage"] = phase
         row["status"] = (
             "failed"
@@ -272,6 +293,24 @@ def task(event):
         )
         db.put(row)
         return {"pending": False}
+
+
+def finalize_event(event, context):
+    """Handle terminal Standard workflow events even when no Task is active."""
+    detail = event["detail"]
+    machine = os.environ["WORKFLOW"]
+    name = detail["name"]
+    expected = machine.replace(":stateMachine:", ":execution:") + ":" + name
+    require(
+        event["source"] == "aws.states"
+        and event["detail-type"] == "Step Functions Execution Status Change"
+        and detail["status"] in ("FAILED", "TIMED_OUT", "ABORTED")
+        and detail["stateMachineArn"] == machine
+        and detail["executionArn"] == expected
+        and re.fullmatch("[a-f0-9]{64}", name),
+        "Unexpected workflow event",
+    )
+    return handler({"phase": "abort", "run_id": name}, context)
 
 
 def handler(event, context):
