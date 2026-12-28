@@ -270,3 +270,70 @@ def test_invalid_outputs_cannot_prove_apply(aws):
     )
     assert "output missing" in aws.run("apply", "confirm", token, ok=False)["error"]
     assert aws.run("show", run_id)["state"] == "failed"
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_later_checkpoint_superseded_during_grace(aws, tmp_path, monkeypatch, remote):
+    pipeline = tmp_path / "flow.yaml"
+    pipeline.write_text("steps:\n  - folder: later\n  - folder: config.json\n")
+    later = tmp_path / "later"
+    other = ARN.replace(NAME, "other")
+    later.write_text(json.dumps(dict(DATA, stack_name="other", cloudformation_stack_id=other)))
+    aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN)))
+    inventory(aws)
+    aws.caller()
+    missing(aws, other)
+    first, second = aws.run("plan", "--destroy", "--pipeline", pipeline)
+    token = aws.run("destroy", first["run_id"])["confirm"]
+
+    def supersede(seconds):
+        assert seconds == 60
+        aws.caller()
+        missing(aws, other)
+        aws.run("plan", "--destroy", later)
+
+    monkeypatch.setattr("time.sleep", supersede)
+    args = ["--engine"] if remote else []
+    error = aws.run("destroy", "confirm", token, *args, ok=False)["error"]
+    assert "Later checkpoint superseded" in error
+    assert aws.run("show", second["run_id"])["state"] == "superseded"
+    assert aws.run("show", first["run_id"])["state"] == "failed"
+
+
+def seed_update(aws):
+    aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN)))
+    preview(aws, "UPDATE", "empty")
+    plan = aws.run("plan", aws.config)
+    token = aws.run("apply", plan["run_id"])["confirm"]
+    aws.caller()
+    describe(aws)
+    review(aws, "empty")
+    describe(aws)
+    assert aws.run("apply", "confirm", token)["result"]["no_change"]
+
+
+def test_seeded_update_persists_verified_arn_and_refuses_replacement(aws):
+    seed_update(aws)
+    aws.config.write_text(json.dumps(DATA))
+    aws.caller()
+    describe(aws)
+    assert aws.run("report", aws.config)["stack_id"] == ARN
+    aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN + "b")))
+    assert "conflict" in aws.run("report", aws.config, ok=False)["error"]
+
+
+@pytest.mark.parametrize("terminal", ["DELETE_COMPLETE", "NOT_FOUND"])
+def test_delete_finished_during_grace_releases_recorded_arn(aws, terminal):
+    seed_update(aws)
+    aws.caller()
+    describe(aws, "DELETE_IN_PROGRESS")
+    plan = aws.run("plan", "--destroy", aws.config)
+    token = aws.run("destroy", plan["run_id"])["confirm"]
+    aws.caller()
+    if terminal == "DELETE_COMPLETE":
+        describe(aws, terminal)
+    else:
+        missing(aws, ARN)
+    assert aws.run("destroy", "confirm", token)["result"]["status"] == terminal
+    with sqlite3.connect(aws.db) as db:
+        assert not db.execute("SELECT * FROM stacks").fetchall()

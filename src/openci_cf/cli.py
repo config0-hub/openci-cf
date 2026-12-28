@@ -94,6 +94,8 @@ def mutate(store, args):
         value = sys.stdin.readline().strip()
 
     def check(run):
+        if args.engine:
+            engine.validate_timeout(run["timeout"])
         cf.require(
             run["account"] in os.getenv("OPENCI_CF_ENABLE_APPLY", "").split(","),
             "Account mutations disabled",
@@ -114,7 +116,7 @@ def mutate(store, args):
         return run
     try:
         time.sleep(60 if args.action == "destroy" else 15)
-        check(run)
+        store.after_grace(run, check, args.engine)
         if args.engine:
             return engine.submit(store, run)
         stack = target(run)
@@ -129,7 +131,8 @@ def mutate(store, args):
     except (Exception, KeyboardInterrupt) as exc:
         run["error"] = cf.diagnostic(exc)
         # Once invoke may have happened, keep the same trigger for collection.
-        store.save(run, "submitting" if run.get("state") == "submitting" else "failed")
+        pending = run.get("state") == "submitting" and not isinstance(exc, engine.ResourceRefused)
+        store.save(run, "submitting" if pending else "failed")
         raise cf.Failure(f"Run {run['run_id']}: {run['error']}") from exc
 
 

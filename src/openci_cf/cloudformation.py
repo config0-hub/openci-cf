@@ -15,6 +15,7 @@ from botocore.exceptions import ClientError
 PREVIEW = "CONFIG0_CLOUDFORMATION_PREVIEW="
 RESULT = "CONFIG0_CLOUDFORMATION_RESULT="
 STABLE = {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"}
+DELETED = {"DELETE_COMPLETE", "NOT_FOUND"}
 CAPABILITIES = ("CAPABILITY_IAM", "CAPABILITY_NAMED_IAM", "CAPABILITY_AUTO_EXPAND")
 
 
@@ -264,7 +265,9 @@ class Stack:
         require(plan["stack_id"] == self.arn, "Plan ARN mismatch")
         stack = self.describe()
         if self.operation == "DELETE":
-            require(plan == self.inventory(stack), "Destroy inventory changed")
+            # An exact-ARN deletion can finish during the approval pause.
+            if stack["StackStatus"] not in DELETED:
+                require(plan == self.inventory(stack), "Destroy inventory changed")
             return stack["StackStatus"]
         if self.operation == "CREATE":
             require(stack["StackStatus"] == "REVIEW_IN_PROGRESS", "Create no longer pending review")
@@ -315,10 +318,9 @@ class Stack:
         )
 
     def delete(self, status):
-        terminal = {"DELETE_COMPLETE", "NOT_FOUND"}
-        if status not in terminal | {"DELETE_IN_PROGRESS"}:
+        if status not in DELETED | {"DELETE_IN_PROGRESS"}:
             self.call("delete_stack", StackName=self.arn, ClientRequestToken=self.token)
-        while status not in terminal:
+        while status not in DELETED:
             self.wait()
             status = self.describe()["StackStatus"]
             require(status != "DELETE_FAILED", "DELETE_FAILED")

@@ -45,10 +45,21 @@ def env(method="create"):
 
 
 def envelope(output, success=True, trigger="order"):
+    status = "succeeded" if success else "failed"
     return dict(
         status=success,
         execution_result=dict(
-            trigger_id=trigger, status="succeeded" if success else "failed", steps=[{"output": output}]
+            trigger_id=trigger,
+            status=status,
+            steps=[
+                dict(
+                    step_name="step-0",
+                    status=status,
+                    exit_code=0 if success else 1,
+                    duration_seconds=0.2,
+                    output=output,
+                )
+            ],
         ),
     )
 
@@ -253,3 +264,155 @@ def test_seal_refuses_plaintext(monkeypatch):
     monkeypatch.setattr(engine.subprocess, "run", sops)
     with pytest.raises(cf.Failure):
         engine.seal({"AWS_SESSION_TOKEN": "plain"}, "key")
+
+
+def staged_delete(aws, monkeypatch, ack, timeout=1650):
+    from conftest import DATA
+
+    aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN, timeout=timeout)))
+    aws.caller()
+    missing(aws, ARN)
+    plan = aws.run("plan", "--destroy", aws.config)
+    run_id = plan["run_id"]
+    token = aws.run("destroy", run_id)["confirm"]
+    monkeypatch.setenv("CONFIG0_ENGINE_INTERNAL_BUCKET", "internal")
+    monkeypatch.setenv("CONFIG0_ENGINE_DONE_BUCKET", "done")
+    monkeypatch.setattr(engine, "package", lambda run: b"sealed")
+    aws.s3.add_response(
+        "put_object",
+        {},
+        dict(Bucket="internal", Key=f"executions/{run_id}/source.zip", Body=b"sealed", IfNoneMatch="*"),
+    )
+    if ack is None:
+        ack = dict(status="ok", trigger_id=run_id)
+    aws.fn.add_response("invoke", dict(StatusCode=200, Payload=io.BytesIO(json.dumps(ack).encode())))
+    aws.run("destroy", "confirm", token, "--engine", ok=ack["status"] == "ok")
+    return aws.run("show", run_id)
+
+
+@pytest.mark.parametrize(
+    "ack, refused",
+    [
+        (dict(status="error", errors=["private S3 403"]), True),
+        (dict(status="error", error="private dispatch failure"), False),
+        (dict(status="error", errors=[]), False),
+        (dict(status="error", errors=[None]), False),
+        (dict(status="error", errors=["private"], trigger_id="wrong"), False),
+    ],
+)
+def test_only_explicit_pre_dispatch_refusal_releases_target(aws, monkeypatch, ack, refused):
+    run = staged_delete(aws, monkeypatch, ack)
+    if refused:
+        assert run["state"] == "failed"
+        aws.caller()
+        missing(aws, ARN)
+        assert aws.run("plan", "--destroy", aws.config)["state"] == "ready"
+    else:
+        assert run["state"] == "submitting"
+        assert "Target busy" in aws.run("plan", "--destroy", aws.config, ok=False)["error"]
+
+
+@pytest.mark.parametrize("timeout", [60, 129421])
+def test_invalid_codebuild_budget_preserves_confirmation_for_local_use(aws, timeout):
+    from conftest import DATA
+
+    aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN, timeout=timeout)))
+    aws.caller()
+    missing(aws, ARN)
+    plan = aws.run("plan", "--destroy", aws.config)
+    token = aws.run("destroy", plan["run_id"])["confirm"]
+    error = aws.run("destroy", "confirm", token, "--engine", ok=False)["error"]
+    assert "CodeBuild" in error and not aws.delays
+    aws.caller()
+    missing(aws, ARN)
+    assert aws.run("destroy", "confirm", token)["state"] == "succeeded"
+
+
+@pytest.mark.parametrize("timeout", [61, 129420])
+def test_codebuild_timeout_endpoints(aws, monkeypatch, timeout):
+    assert staged_delete(aws, monkeypatch, None, timeout)["state"] == "submitted"
+
+
+def test_collect_requires_one_complete_step_and_consistent_result(aws, monkeypatch):
+    run = staged_delete(aws, monkeypatch, None)
+    trigger = run["run_id"]
+    output = cf.RESULT + json.dumps(
+        dict(
+            operation="DELETE", trigger_id=trigger, stack_id=ARN, status="DELETE_COMPLETE", success=True
+        )
+    )
+    step = dict(step_name="step-0", status="succeeded", exit_code=0, duration_seconds=1.2, output=output)
+    valid = dict(trigger_id=trigger, status="succeeded", steps=[step])
+
+    def collect(raw, ok=False):
+        aws.s3.add_response(
+            "get_object",
+            dict(Body=io.BytesIO(json.dumps(raw).encode())),
+            dict(Bucket="done", Key=run["done_key"]),
+        )
+        aws.run("collect", trigger, ok=ok)
+        return aws.run("show", trigger)["state"]
+
+    for raw in [
+        dict(valid, error="private", steps=[dict(output=output)]),
+        dict(valid, error=None),
+        dict(valid, extra=True),
+        dict(valid, steps=[]),
+        dict(valid, steps=[step, step]),
+        dict(valid, steps=[dict(output=output)]),
+        dict(valid, status="failed"),
+        dict(valid, status="failed", steps=[]),
+        dict(valid, status="failed", steps=[], error="x" * 2001),
+    ]:
+        assert collect(raw) == "submitted"
+    for override in [
+        dict(step_name="step-1"),
+        dict(exit_code=False),
+        dict(exit_code=1),
+        dict(extra=True),
+        dict(status="failed"),
+        dict(duration_seconds=True),
+        dict(duration_seconds=-1),
+        dict(duration_seconds=float("nan")),
+        dict(duration_seconds=float("inf")),
+        dict(output=None),
+    ]:
+        assert collect(dict(valid, steps=[step | override])) == "submitted"
+    assert collect(valid, ok=True) == "succeeded"
+
+
+def test_codebuild_failed_fallback_closes_run(aws, monkeypatch):
+    run = staged_delete(aws, monkeypatch, None)
+    raw = dict(
+        trigger_id=run["run_id"], status="failed", error="codebuild_failed_without_result", steps=[]
+    )
+    aws.s3.add_response("get_object", dict(Body=io.BytesIO(json.dumps(raw).encode())))
+    aws.run("collect", run["run_id"], ok=False)
+    assert aws.run("show", run["run_id"])["state"] == "failed"
+
+
+def test_config0_three_steps_require_real_create_arn():
+    result = dict(
+        trigger_id="order",
+        operation="CREATE",
+        change_set_id=CHANGE,
+        success=True,
+        status="CREATE_COMPLETE",
+        outputs={},
+    )
+
+    def wrapped(arn):
+        marker = json.dumps(dict(result, stack_id=arn))
+        values = envelope(cf.PREVIEW + marker + "\n" + cf.RESULT + marker)
+        steps = values["execution_result"]["steps"]
+        steps[:0] = [dict(output=""), dict(output="")]
+        for i, step in enumerate(steps):
+            step.update(step_name=f"step-{i}", status="succeeded", exit_code=0, duration_seconds=0.1)
+        return values
+
+    assert read(wrapped(ARN))["success"]
+    with pytest.raises(ValueError):
+        read(wrapped(None))
+    preview_only = cf.PREVIEW + json.dumps(dict(result, success=False, stack_id=None))
+    with pytest.raises(ValueError):
+        read(envelope(preview_only, False))

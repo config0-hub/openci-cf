@@ -121,10 +121,15 @@ class Registry:
                 (state, json.dumps(run), run["run_id"]),
             )
             require(changed.rowcount, "Run already closed")
-            if run["operation"] == "CREATE" and run.get("stack_id"):
+            if (run["operation"] == "CREATE" and run.get("stack_id")) or (
+                run["operation"] == "UPDATE" and state == "succeeded"
+            ):
+                # UPDATE can start with an explicit ARN and an empty journal.
+                # Verify any existing binding in the same transaction as the result.
                 self.db.execute(
                     "INSERT OR IGNORE INTO stacks VALUES(?,?)", (run["identity"], run["stack_id"])
                 )
+                require(self.arn(run) == run["stack_id"], "Recorded ARN changed")
             if run["operation"] == "DELETE" and state == "succeeded":
                 self.db.execute(
                     "DELETE FROM stacks WHERE target=? AND arn=?", (run["identity"], run["stack_id"])
@@ -139,6 +144,23 @@ class Registry:
                 require(row.rowcount == 1, "Pipeline superseded")
                 run["state"] = "ready"
 
+    def _check_checkpoints(self, run):
+        (prior,) = self.db.execute("SELECT prior FROM runs WHERE id=?", (run["run_id"],)).fetchone()
+        require(not prior or self.get(prior)["state"] == "succeeded", "Previous checkpoint incomplete")
+        if run.get("pipeline"):
+            for later in run["remaining"]:
+                require(self.get(later)["state"] == "ready", "Later checkpoint superseded")
+
+    def after_grace(self, run, check, remote):
+        # Other folders can be replanned while this run is paused.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.get(run["run_id"])
+            expected = "submitting" if remote else "executing"
+            require(current["state"] == expected, "Confirmation no longer active")
+            self._check_checkpoints(current)
+            check(current)
+
     def approval(self, verb, value, confirm, check, remote):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -150,13 +172,7 @@ class Registry:
                 value = row[0]
             run = self.get(value)
             require(run["state"] == "ready" and run["verb"] == verb, "No matching ready plan")
-            (prior,) = self.db.execute("SELECT prior FROM runs WHERE id=?", (value,)).fetchone()
-            require(
-                not prior or self.get(prior)["state"] == "succeeded", "Previous checkpoint incomplete"
-            )
-            if run.get("pipeline"):
-                for later in run["remaining"]:
-                    require(self.get(later)["state"] == "ready", "Later checkpoint superseded")
+            self._check_checkpoints(run)
             check(run)
             if not confirm:
                 token = secrets.token_hex(32)

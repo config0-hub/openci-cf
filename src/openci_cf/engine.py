@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import math
 import os
 import subprocess
 import time
@@ -13,6 +14,16 @@ from botocore.config import Config
 
 from . import cloudformation as cf
 from .publisher import read_cloudformation_result
+
+
+class ResourceRefused(cf.Failure):
+    """The init job rejected package resources before dispatch."""
+
+
+def validate_timeout(seconds):
+    # XE dispatcher rounds up and adds three minutes to StartBuild's override.
+    minutes = (seconds + 59) // 60 + 3
+    cf.require(5 <= minutes <= 2160, "CodeBuild timeout override must be 5 to 2160 minutes")
 
 
 def seal(env, key):
@@ -71,6 +82,7 @@ def package(run):
 
 
 def submit(store, run):
+    validate_timeout(run["timeout"])
     trigger = run["run_id"]
     bucket = os.environ["CONFIG0_ENGINE_INTERNAL_BUCKET"]
     key = f"executions/{trigger}/source.zip"
@@ -99,9 +111,54 @@ def submit(store, run):
         response["StatusCode"] == 200 and not response.get("FunctionError"), "Engine invocation failed"
     )
     ack = json.loads(response["Payload"].read())
+    # Only this exact plural-errors response precedes dispatch. A singular
+    # error can also result from losing the response after dispatch.
+    if (
+        isinstance(ack, dict)
+        and set(ack) == {"status", "errors"}
+        and ack["status"] == "error"
+        and isinstance(ack["errors"], list)
+        and ack["errors"]
+        and all(isinstance(item, str) and item.strip() for item in ack["errors"])
+    ):
+        raise ResourceRefused("Engine refused package resources before dispatch")
     cf.require(ack["status"] == "ok" and ack["trigger_id"] == trigger, "Invalid engine acknowledgement")
     store.save(run, "submitted")
     return run
+
+
+def _validate_result(raw, trigger):
+    """Validate the single-command XE contract before closing a standalone run."""
+    invalid = "Malformed engine result"
+    cf.require(isinstance(raw, dict) and set(raw) <= {"trigger_id", "status", "steps", "error"}, invalid)
+    cf.require(raw.get("trigger_id") == trigger, "Engine result trigger mismatch")
+    status, steps = raw.get("status"), raw.get("steps")
+    cf.require(status in ("succeeded", "failed") and isinstance(steps, list), invalid)
+    if "error" in raw:
+        error = raw["error"]
+        cf.require(status == "failed" and isinstance(error, str) and 0 < len(error) <= 2000, invalid)
+        if not steps:
+            return  # CodeBuild finalizer or failure before the first command.
+    cf.require(len(steps) == 1, invalid)
+    step = steps[0]
+    cf.require(
+        isinstance(step, dict)
+        and set(step) == {"step_name", "status", "exit_code", "duration_seconds", "output"},
+        invalid,
+    )
+    code, duration = step["exit_code"], step["duration_seconds"]
+    cf.require(
+        step["step_name"] == "step-0"
+        and step["status"] == status
+        and type(code) is int
+        and -128 <= code <= 255
+        and (code == 0) == (status == "succeeded")
+        and type(duration) in (int, float)
+        and duration >= 0
+        and math.isfinite(duration)
+        and isinstance(step["output"], str),
+        invalid,
+    )
 
 
 def collect(store, run):
@@ -110,7 +167,7 @@ def collect(store, run):
     )
     response = boto3.client("s3").get_object(Bucket=run["done_bucket"], Key=run["done_key"])
     raw = json.loads(response["Body"].read())
-    cf.require(raw["trigger_id"] == run["run_id"], "Engine result trigger mismatch")
+    _validate_result(raw, run["run_id"])
     if raw["status"] == "failed":
         store.save(run, "failed")
         raise cf.Failure("Engine reported failure. Inspect the recorded stack and engine execution.")

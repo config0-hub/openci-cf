@@ -50,7 +50,11 @@ def read_cloudformation_result(
         ):
             raise ValueError("Invalid engine trigger or status")
         success = raw["status"] == "succeeded"
-        if values["status"] is not success or not isinstance(raw["steps"], list):
+        if (
+            values["status"] is not success
+            or not isinstance(raw["steps"], list)
+            or (success and "error" in raw)
+        ):
             raise ValueError("Inconsistent engine result")
         markers = []
         for step in raw["steps"]:
@@ -69,6 +73,8 @@ def read_cloudformation_result(
             raise ValueError("Missing or ambiguous CloudFormation evidence")
         result = markers[-1][1]
         arn = result["stack_id"]
+        if not arn:
+            raise ValueError("Missing CloudFormation stack ARN")
         cf.validate_identity(account, region, name, arn)
         if (operation != "CREATE" or stack_id is not None) and stack_id != arn:
             raise ValueError("Wrong recorded ARN")
