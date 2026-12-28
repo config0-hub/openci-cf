@@ -59,6 +59,12 @@ def selection(git, run, intent=None):
     return names, checkpoint
 
 
+def retained(item):
+    """DynamoDB can still return evidence past its retention deadline."""
+    ttl = item.get("expire_ttl") if item else None
+    return type(ttl) is int and ttl > time.time()
+
+
 def predecessors(db, run, source, configs, targets, index):
     """Rebuild credit from each target's latest mutation and its terminal confirmation."""
     prefix = []
@@ -68,7 +74,7 @@ def predecessors(db, run, source, configs, targets, index):
         previous = db.get("run#" + previous_id) if previous_id else None
         expected = {**run["checkpoint"], "step_index": position}
         require(
-            previous
+            retained(previous)
             and previous["status"] == "succeeded"
             and "confirm" in previous
             and previous["run_id"] == previous_id
@@ -81,7 +87,7 @@ def predecessors(db, run, source, configs, targets, index):
         )
         row = db.get(previous["pk"], folder_key(name))
         require(
-            row
+            retained(row)
             and row["status"] == "succeeded"
             and row["pin"] == configs[name]["pin"]
             and row["stack_id"] == target["arn"]

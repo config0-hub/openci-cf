@@ -31,14 +31,20 @@ def folder_key(name):
     return "folder#" + hashlib.sha256(name.encode()).hexdigest()
 
 
+def _registry_integer(number):
+    # Do not turn a fractional DynamoDB deadline into a valid integer TTL.
+    value = int(number)
+    require(value == number, "Non-integral registry number")
+    return value
+
+
 class Registry:
     def __init__(self):
         self.table = boto3.resource("dynamodb").Table(os.environ["REGISTRY"])
 
     def get(self, pk, sk="meta"):
         item = self.table.get_item(Key={"pk": pk, "sk": sk}, ConsistentRead=True).get("Item")
-        # No fractional values are written to the registry.
-        return json.loads(json.dumps(item, default=int))
+        return json.loads(json.dumps(item, default=_registry_integer))
 
     def put(self, row, *, consume=False, lock_run=None):
         revision = row.get("revision", 0)

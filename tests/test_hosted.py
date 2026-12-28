@@ -14,6 +14,7 @@ import time
 import venv
 import zipfile
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -714,6 +715,73 @@ def test_replaced_predecessor_invalidates_suffix(host):
     h.run("cf apply pipeline demo step 2")
     h.run("cf apply confirm " + h.token())
     assert h.second.called == "CREATE"
+
+
+def test_expired_predecessor_before_replan_requires_restart(host):
+    h = host
+    two_targets(h)
+    prior = h.run("cf apply confirm " + h.token())
+    h.now += 90 * 86400 + 120
+    for key in ("meta", folder_key(FOLDER)):
+        assert h.db.get(prior["pk"], key)["expire_ttl"] < workflow.time.time()
+
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2", "failed")
+    assert h.second.called is None
+    h.run("cf apply pipeline demo step 1")
+    replacement = h.run("cf apply confirm " + h.token())
+    h.now += 2
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2")
+    completed = h.run("cf apply confirm " + h.token())
+    assert completed["predecessors"] == [replacement["run_id"]]
+    assert h.second.called == "CREATE"
+
+
+@pytest.mark.parametrize("key", ["meta", folder_key(FOLDER)], ids=["run", "folder"])
+@pytest.mark.parametrize("during_grace", [False, True], ids=["at-consumption", "after-grace"])
+def test_predecessor_expiry_blocks_confirmation(host, key, during_grace):
+    h = host
+    two_targets(h)
+    prior = h.run("cf apply confirm " + h.token())
+    # Normally the run expires first. Isolate the folder deadline as well.
+    deadline = prior["expire_ttl"]
+    if key != "meta":
+        deadline -= 60
+        h.db.table.update_item(
+            Key={"pk": prior["pk"], "sk": key},
+            UpdateExpression="SET expire_ttl = :deadline",
+            ExpressionAttributeValues={":deadline": deadline},
+        )
+    h.now += deadline - int(workflow.time.time()) - 8
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2")
+    token = h.token()
+    requests = len(h.requests)
+    if not during_grace:
+        h.now += 8
+    h.run("cf apply confirm " + token, "failed")
+    assert h.db.get(prior["pk"], key)["expire_ttl"] <= workflow.time.time()
+    intent = h.db.get("intent#" + token)
+    assert intent["expires_at"] > workflow.time.time()
+    assert intent["used"] is during_grace
+    assert len(h.requests) == requests
+    assert h.second.called is None
+
+
+@pytest.mark.parametrize("ttl", [None, "9999999999", Decimal("9999999999.5")])
+def test_invalid_predecessor_retention_denies_intent(host, ttl):
+    h = host
+    two_targets(h)
+    prior = h.run("cf apply confirm " + h.token())
+    if ttl is None:
+        del prior["expire_ttl"]
+    else:
+        prior["expire_ttl"] = ttl
+    h.db.table.put_item(Item=prior)
+    h.now += 2
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 2", "failed")
 
 
 def test_restart_completed_pipeline(host):
