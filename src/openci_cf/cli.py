@@ -4,12 +4,17 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
-from . import cloudformation as cf, config, engine
+import yaml
+
+from . import cloudformation as cf
+from . import config, engine
 from .registry import Registry
 
 
@@ -151,7 +156,7 @@ def dispatch(store, args):
     pipeline = {}
     if args.pipeline and args.action == "plan":
         path = Path(args.pipeline).resolve()
-        pipeline = dict(pipeline=str(path), pipeline_pin=hashlib.sha256(path.read_bytes()).hexdigest())
+        pipeline = {"pipeline": str(path), "pipeline_pin": hashlib.sha256(path.read_bytes()).hexdigest()}
     paths = config.folders(args.paths, args.pipeline, destroy)
     configs = [config.load(path, args.action == "plan" and not destroy) for path in paths]
     cf.require(len({c["identity"] for c in configs}) == len(paths), "Duplicate stack")
@@ -200,6 +205,6 @@ def main(argv=None):
             store.db.close()
         print(json.dumps(result, indent=2))
         return 0
-    except Exception as exc:
+    except cf.WORKER_ERRORS + (sqlite3.Error, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(json.dumps({"error": cf.diagnostic(exc)}), file=sys.stderr)
         return 1

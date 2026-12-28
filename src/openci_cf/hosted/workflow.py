@@ -5,12 +5,16 @@ import os
 import re
 import time
 import uuid
+from http.client import HTTPException
+from subprocess import SubprocessError
 
-from ..cloudformation import Failure, require, validate_identity
+import yaml
+
+from ..cloudformation import WORKER_ERRORS, Failure, require, validate_identity
 from ..engine import ResourceRefused
 from . import gates, transport
 from .github import GitHub
-from .registry import Registry, folder_key, registration
+from .registry import Conflict, Registry, folder_key, registration
 
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
 
@@ -68,7 +72,7 @@ def prepare(db, git, run):
             run.update(source_run_id=intent["source_run_id"])
     run.update(jobs=names)
     db.put(run)
-    return dict(run_id=run["run_id"], folders=names, wait=wait)
+    return {"run_id": run["run_id"], "folders": names, "wait": wait}
 
 
 def identity(git, folder, cfg, target, action):
@@ -202,7 +206,7 @@ def finish(db, git, run, failure=None):
     for folder in run.get("jobs", []):
         row = db.get(run["pk"], folder_key(folder))
         if not row or row["status"] not in TERMINAL:
-            row = row or dict(pk=run["pk"], sk=folder_key(folder), folder=folder)
+            row = row or {"pk": run["pk"], "sk": folder_key(folder), "folder": folder}
             row.update(status="infrastructure_error")
             db.put(row)
         rows.append(row)
@@ -225,7 +229,7 @@ def finish(db, git, run, failure=None):
     ):
         try:
             git.comment(run["notification_target"]["pr_number"], summary(run, rows))
-        except Exception:
+        except (Failure, HTTPException, OSError, ValueError, RuntimeError):
             run["notification_failed"] = True
             if run["action"] in ("plan", "plan_destroy"):
                 run["status"] = "failed"
@@ -279,10 +283,12 @@ def task(event):
         if phase == "prepare":
             run["failure_stage"] = "prepare"
             finish(db, git, run, "failed" if isinstance(exc, Failure) else "infrastructure_error")
-            return dict(run_id=run["run_id"], folders=[], wait=0)
-        row = db.get(run["pk"], folder_key(event["folder"])) or dict(
-            pk=run["pk"], sk=folder_key(event["folder"]), folder=event["folder"]
-        )
+            return {"run_id": run["run_id"], "folders": [], "wait": 0}
+        row = db.get(run["pk"], folder_key(event["folder"])) or {
+            "pk": run["pk"],
+            "sk": folder_key(event["folder"]),
+            "folder": event["folder"],
+        }
         if isinstance(exc, ResourceRefused):
             row["dispatch_possible"] = False
         row["failure_stage"] = phase
@@ -316,6 +322,6 @@ def finalize_event(event, context):
 def handler(event, context):
     try:
         return task(event)
-    except Exception:
+    except WORKER_ERRORS + (Conflict, HTTPException, SubprocessError, yaml.YAMLError):
         # Avoid Lambda exception rendering of untrusted inputs and AWS messages.
         raise RuntimeError("OpenCI-CF workflow task failed") from None

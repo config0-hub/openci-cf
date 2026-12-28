@@ -10,7 +10,7 @@ import time
 import uuid
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 PREVIEW = "CONFIG0_CLOUDFORMATION_PREVIEW="
 RESULT = "CONFIG0_CLOUDFORMATION_RESULT="
@@ -21,6 +21,21 @@ CAPABILITIES = ("CAPABILITY_IAM", "CAPABILITY_NAMED_IAM", "CAPABILITY_AUTO_EXPAN
 
 class Failure(Exception):
     """A diagnostic safe for an execution log."""
+
+
+# AWS transport, malformed responses, configuration and stack validation.
+WORKER_ERRORS = (
+    Failure,
+    ClientError,
+    BotoCoreError,
+    OSError,
+    LookupError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    ArithmeticError,
+    RuntimeError,
+)
 
 
 def require(condition, message):
@@ -108,7 +123,7 @@ class Stack:
         self.deadline = deadline
         self.token = "openci-" + str(uuid.uuid4())
         self.operation = operation
-        self.result = dict(operation=operation, trigger_id=trigger, success=False)
+        self.result = {"operation": operation, "trigger_id": trigger, "success": False}
 
     def check(self):
         require(
@@ -181,7 +196,7 @@ class Stack:
             ChangeSetName=self.token,
             ClientToken=self.token,
             TemplateBody=body,
-            Parameters=[dict(ParameterKey=k, ParameterValue=v) for k, v in params.items()],
+            Parameters=[{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()],
             **({"Capabilities": caps} if caps else {}),
         )
         arn, change = created["StackId"], created["Id"]
@@ -195,7 +210,7 @@ class Stack:
 
     def review(self, change):
         change_identity(change, self.region, self.account)
-        args = dict(StackName=self.arn, ChangeSetName=change)
+        args = {"StackName": self.arn, "ChangeSetName": change}
         changes, seen = [], set()
         while True:
             page = self.call("describe_change_set", **args)
@@ -215,7 +230,7 @@ class Stack:
                     )
                 )
             ):
-                return dict(no_change=True, changes=[])
+                return {"no_change": True, "changes": []}
             require(
                 status == "CREATE_COMPLETE" and page["ExecutionStatus"] == "AVAILABLE",
                 "Change set not executable",
@@ -238,7 +253,7 @@ class Stack:
                 )
             token = page.get("NextToken")
             if not token:
-                return dict(no_change=False, changes=changes)
+                return {"no_change": False, "changes": changes}
             require(token not in seen, "Repeated change set page")
             seen.add(token)
             args["NextToken"] = token
@@ -255,11 +270,11 @@ class Stack:
                 resources.append(
                     {k: item[k] for k in ("LogicalResourceId", "ResourceType", "ResourceStatus")}
                 )
-        return dict(
-            stack_id=self.arn,
-            before=snapshot(stack),
-            resources=sorted(resources, key=lambda item: item["LogicalResourceId"]),
-        )
+        return {
+            "stack_id": self.arn,
+            "before": snapshot(stack),
+            "resources": sorted(resources, key=lambda item: item["LogicalResourceId"]),
+        }
 
     def recheck(self, plan):
         require(plan["stack_id"] == self.arn, "Plan ARN mismatch")
@@ -352,7 +367,7 @@ def emit(prefix, result):
 
 def worker(env, approved=False):
     """Run an authorized publisher order or a previously confirmed OpenCI plan."""
-    result = dict(trigger_id=env.get("EXECUTION_ID"), success=False)
+    result = {"trigger_id": env.get("EXECUTION_ID"), "success": False}
     try:
         arn = env.get("CFN_STACK_ID") or None
         op = {"create": "UPDATE" if arn else "CREATE", "destroy": "DELETE"}[env["METHOD"]]
@@ -398,7 +413,7 @@ def worker(env, approved=False):
             stack.delete(status)
         else:
             stack.execute(plan, keys)
-    except Exception as exc:
+    except WORKER_ERRORS as exc:
         result["error"] = diagnostic(exc)
     emit(RESULT, result)
     return 0 if result["success"] else 1

@@ -110,18 +110,18 @@ def parse(data, template, read_template):
     # existing AWS artifact requires identical AWS inputs, while every intent
     # still binds the whole config, including gates and selected outputs.
     artifact_pin = hashlib.sha256(json.dumps([body, params, caps], sort_keys=True).encode()).hexdigest()
-    return dict(
-        artifact_pin=artifact_pin,
-        capabilities=caps if template else [],
-        identity=f"{account}/{region}/{name}",
-        account=account,
-        region=region,
-        name=name,
-        arn=arn,
-        timeout=timeout,
-        keys=keys,
-        pin=pin,
-        apply=data.get("apply", {}).get("allow", False),
-        destroy=data.get("destroy", {}).get("allow", False),
-        inputs=(body, params, caps),
-    )
+    return {
+        "artifact_pin": artifact_pin,
+        "capabilities": caps if template else [],
+        "identity": f"{account}/{region}/{name}",
+        "account": account,
+        "region": region,
+        "name": name,
+        "arn": arn,
+        "timeout": timeout,
+        "keys": keys,
+        "pin": pin,
+        "apply": data.get("apply", {}).get("allow", False),
+        "destroy": data.get("destroy", {}).get("allow", False),
+        "inputs": (body, params, caps),
+    }

@@ -13,13 +13,13 @@ GRACE = {"apply": 15, "destroy": 60}
 
 
 def binding(run):
-    return dict(
-        trigger_id=run["trigger_id"],
-        repo_name=run["repo_name"],
-        pr_number=run["notification_target"]["pr_number"],
-        commit_hash=run["commit_hash"],
-        action=run["action"],
-    )
+    return {
+        "trigger_id": run["trigger_id"],
+        "repo_name": run["repo_name"],
+        "pr_number": run["notification_target"]["pr_number"],
+        "commit_hash": run["commit_hash"],
+        "action": run["action"],
+    }
 
 
 def token_record(db, run):
@@ -43,9 +43,12 @@ def selection(git, run, intent=None):
         names, generation = git.pipeline(run["commit_hash"], pipeline)
         step = command.get("step_index", command.get("pipeline_step", 1))
         require(1 <= step <= len(names), "Invalid checkpoint")
-        checkpoint = dict(
-            pipeline=pipeline, pipeline_sha256=generation, step_index=step, step_count=len(names)
-        )
+        checkpoint = {
+            "pipeline": pipeline,
+            "pipeline_sha256": generation,
+            "step_index": step,
+            "step_count": len(names),
+        }
     else:
         names = command["folders"]
         checkpoint = {}
@@ -167,13 +170,13 @@ def issue(db, git, run, checked, target):
     db.put(target)
     run.update(intent_id=intent["intent_id"], source_run_id=checked["source_run_id"])
     db.put(run)
-    block = dict(
-        intent_id=intent["intent_id"],
-        confirm_token=token,
-        expires_at=intent["expires_at"],
-        pipeline=intent.get("pipeline"),
-        step=intent.get("step_index"),
-    )
+    block = {
+        "intent_id": intent["intent_id"],
+        "confirm_token": token,
+        "expires_at": intent["expires_at"],
+        "pipeline": intent.get("pipeline"),
+        "step": intent.get("step_index"),
+    }
     git.comment(
         intent["pr_number"],
         f"OpenCI-CF {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"

@@ -46,11 +46,11 @@ def credentials(settings, job, timeout):
         ExternalId=external,
         DurationSeconds=max(900, timeout + 300),
     )["Credentials"]
-    target = dict(
-        aws_access_key_id=session["AccessKeyId"],
-        aws_secret_access_key=session["SecretAccessKey"],
-        aws_session_token=session["SessionToken"],
-    )
+    target = {
+        "aws_access_key_id": session["AccessKeyId"],
+        "aws_secret_access_key": session["SecretAccessKey"],
+        "aws_session_token": session["SessionToken"],
+    }
     caller = boto3.client("sts", **target).get_caller_identity()
     expected = f"arn:aws:sts::{account}:assumed-role/{role.split('/')[-1]}/{job['execution_id']}"
     cf.require(
@@ -109,16 +109,16 @@ def dispatch(settings, job, timeout, before_send):
     encrypted = package(job, env)
     boto3.client("s3").put_object(Bucket=bucket, Key=key, Body=encrypted, IfNoneMatch="*")
     mutation = job["action"] in MUTATIONS
-    payload = dict(
-        trigger_id=trigger,
-        s3_package_uri=f"s3://{bucket}/{key}",
-        sops_type="kms",
-        sops_path="",
-        commands_b64=base64.b64encode(b'["python3 -s runner.py"]').decode(),
-        done_endpoint=f"s3://{os.environ['DONE_BUCKET']}/{trigger}/done",
-        execution_target="codebuild" if mutation or timeout > 800 else "lambda",
-        timeout_seconds=timeout,
-    )
+    payload = {
+        "trigger_id": trigger,
+        "s3_package_uri": f"s3://{bucket}/{key}",
+        "sops_type": "kms",
+        "sops_path": "",
+        "commands_b64": base64.b64encode(b'["python3 -s runner.py"]').decode(),
+        "done_endpoint": f"s3://{os.environ['DONE_BUCKET']}/{trigger}/done",
+        "execution_target": "codebuild" if mutation or timeout > 800 else "lambda",
+        "timeout_seconds": timeout,
+    }
     if mutation:
         fields = dict(
             payload,
@@ -232,9 +232,12 @@ def proof(row, raw):
             and "error" not in marker
             and all(
                 marker[k] == v
-                for k, v in dict(
-                    trigger_id=row["execution_id"], operation=op, pin=row["pin"], action=action
-                ).items()
+                for k, v in {
+                    "trigger_id": row["execution_id"],
+                    "operation": op,
+                    "pin": row["pin"],
+                    "action": action,
+                }.items()
             ),
             "Mismatched result",
         )
@@ -252,7 +255,7 @@ def proof(row, raw):
     if action in ("report", "plan_destroy"):
         states = get_session().get_service_model("cloudformation").shape_for("StackStatus").enum
         cf.require(status == "NOT_FOUND" or status in states, "Unknown stack status")
-    evidence = dict(stack_id=arn, stack_status=status)
+    evidence = {"stack_id": arn, "stack_status": status}
     if change:
         change_id = result["change_set_id"]
         cf.change_identity(change_id, row["region"], row["account"])

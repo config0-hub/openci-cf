@@ -7,8 +7,10 @@ import os
 import re
 import time
 from datetime import datetime
+from http.client import HTTPException
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 from ..cloudformation import Failure, require
 from .github import GitHub, command, folders
@@ -40,12 +42,12 @@ def api(event, settings, raw):
         or any(name not in settings["targets"] for name in names)
     ):
         raise PermissionError
-    return body["idempotency_key"], dict(
-        action=body["action"],
-        commit_hash=body["commit_hash"].lower(),
-        folders=names,
-        notification_target={"type": "registry"},
-    )
+    return body["idempotency_key"], {
+        "action": body["action"],
+        "commit_hash": body["commit_hash"].lower(),
+        "folders": names,
+        "notification_target": {"type": "registry"},
+    }
 
 
 def webhook(event, settings, raw):
@@ -83,12 +85,16 @@ def webhook(event, settings, raw):
         commit_hash=sha,
         command_comment_id=comment["id"],
         actor=actor,
-        notification_target=dict(type="github_pr", pr_number=pr),
+        notification_target={"type": "github_pr", "pr_number": pr},
     )
 
 
 def response(code, **body):
-    return dict(statusCode=code, headers={"content-type": "application/json"}, body=json.dumps(body))
+    return {
+        "statusCode": code,
+        "headers": {"content-type": "application/json"},
+        "body": json.dumps(body),
+    }
 
 
 def handler(event, context):
@@ -115,7 +121,7 @@ def handler(event, context):
         return response(403)
     except (Failure, ValueError, TypeError, AttributeError, KeyError):
         return response(400)
-    except Exception:
+    except (BotoCoreError, ClientError, HTTPException, OSError, RuntimeError):
         return response(503)
     try:
         run, created = Registry().accept(settings, source, key, request)
@@ -132,5 +138,5 @@ def handler(event, context):
         return response(202, run_id=run["run_id"], created=created)
     except Conflict:
         return response(409)
-    except Exception:
+    except (BotoCoreError, ClientError, OSError, RuntimeError, KeyError, TypeError, ValueError):
         return response(503)

@@ -24,7 +24,7 @@ def run_cloudformation():
     if env["METHOD"] == "create":
         for key in ("CFN_TEMPLATE_BODY", "CFN_PARAMETERS", "CFN_CAPABILITIES", "CFN_OUTPUT_KEYS"):
             build[key] = env[key]
-    env["CODEBUILD_PARAMS_HASH"] = b64_encode(dict(env_vars=settings, build_env_vars=build))
+    env["CODEBUILD_PARAMS_HASH"] = b64_encode({"env_vars": settings, "build_env_vars": build})
     CodebuildSrcFileHelper(program=cf.__file__).run()
 
 

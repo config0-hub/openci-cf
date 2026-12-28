@@ -44,6 +44,7 @@ def seal(env, key):
         ],
         input=json.dumps(env).encode(),
         capture_output=True,
+        check=False,
         cwd="/",
         timeout=60,
         env={k: v for k, v in os.environ.items() if not k.startswith(("CONFIG0_TARGET_", "SOPS_"))},
@@ -92,16 +93,16 @@ def submit(store, run):
         done_bucket=os.environ["CONFIG0_ENGINE_DONE_BUCKET"],
         done_key=f"executions/{trigger}/xe_result.json",
     )
-    payload = dict(
-        trigger_id=trigger,
-        s3_package_uri=f"s3://{bucket}/{key}",
-        sops_type="kms",
-        sops_path="",
-        execution_target="codebuild",
-        commands_b64=base64.b64encode(b'["python3 cloudformation.py --approved"]').decode(),
-        done_endpoint=f"s3://{run['done_bucket']}/{run['done_key']}",
-        timeout_seconds=run["timeout"],
-    )
+    payload = {
+        "trigger_id": trigger,
+        "s3_package_uri": f"s3://{bucket}/{key}",
+        "sops_type": "kms",
+        "sops_path": "",
+        "execution_target": "codebuild",
+        "commands_b64": base64.b64encode(b'["python3 cloudformation.py --approved"]').decode(),
+        "done_endpoint": f"s3://{run['done_bucket']}/{run['done_key']}",
+        "timeout_seconds": run["timeout"],
+    }
     function = os.environ.get("CONFIG0_ENGINE_INIT_LAMBDA", "config0-xe-init-job")
     boto3.client("s3").put_object(Bucket=bucket, Key=key, Body=package(run), IfNoneMatch="*")
     client = boto3.client("lambda", config=Config(retries={"total_max_attempts": 1}))
@@ -179,7 +180,7 @@ def collect(store, run):
         raise cf.Failure("Engine reported failure. Inspect the recorded stack and engine execution.")
     try:
         result = read_cloudformation_result(
-            dict(status=True, execution_result=raw),
+            {"status": True, "execution_result": raw},
             trigger_id=run["run_id"],
             operation=run["operation"],
             account=run["account"],

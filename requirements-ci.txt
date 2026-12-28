@@ -1,0 +1,9 @@
+build==1.6.1
+setuptools==84.2.1
+wheel==0.48.0
+pytest==9.2.0
+moto[dynamodb,s3,sts]==5.2.7
+boto3==1.45.8
+PyYAML==6.0.5
+ruff==0.17.8
+cfn-lint==1.64.0 ; python_version == "3.12"

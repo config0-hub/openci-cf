@@ -4,3 +4,4 @@ recursive-include examples *.yaml
 include scripts/check.sh
 recursive-include infra *.yaml *.json
 include scripts/package-hosted.sh
+include requirements-ci.txt

@@ -80,7 +80,7 @@ def run(job):
         # Even selected output values stay off engine stdout and PRs.
         if "outputs" in result:
             result["output_keys"] = sorted(result.pop("outputs"))
-    except Exception:
+    except cf.WORKER_ERRORS:
         result.pop("outputs", None)
         result.update(success=False, error="CloudFormation operation failed")
     cf.emit(cf.RESULT, result)

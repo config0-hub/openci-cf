@@ -1,7 +1,8 @@
 import json
 import sqlite3
-from botocore.stub import ANY
+
 import pytest
+from botocore.stub import ANY
 from conftest import ACCOUNT, ARN, DATA, NAME, NOW, describe, execute, missing, preview, review
 
 
@@ -10,7 +11,7 @@ def test_full_lifecycle(aws):
     preview(aws)
     planned = run("plan", aws.config)
     assert planned["plan"]["changes"][1]["Replacement"] == "True"
-    assert "private".encode() not in aws.db.read_bytes()
+    assert b"private" not in aws.db.read_bytes()
     aws.caller()
     describe(aws, "REVIEW_IN_PROGRESS")
     review(aws)
@@ -46,18 +47,18 @@ def test_full_lifecycle(aws):
     describe(aws)
     assert run("report", aws.config)["outputs"] == {"URL": "public"}
     aws.caller()
-    aws.cf.add_response("detect_stack_drift", {"StackDriftDetectionId": "d"}, dict(StackName=ARN))
+    aws.cf.add_response("detect_stack_drift", {"StackDriftDetectionId": "d"}, {"StackName": ARN})
     for state in ("DETECTION_IN_PROGRESS", "DETECTION_COMPLETE"):
         aws.cf.add_response(
             "describe_stack_drift_detection_status",
-            dict(
-                StackId=ARN,
-                StackDriftDetectionId="d",
-                DetectionStatus=state,
-                StackDriftStatus="DRIFTED",
-                Timestamp=NOW,
-            ),
-            dict(StackDriftDetectionId="d"),
+            {
+                "StackId": ARN,
+                "StackDriftDetectionId": "d",
+                "DetectionStatus": state,
+                "StackDriftStatus": "DRIFTED",
+                "Timestamp": NOW,
+            },
+            {"StackDriftDetectionId": "d"},
         )
     assert run("drift", aws.config)["status"] == "DRIFTED"
     inventory(aws)
@@ -66,7 +67,7 @@ def test_full_lifecycle(aws):
     run("apply", plan["run_id"], ok=False)
     token = run("destroy", plan["run_id"])["confirm"]
     inventory(aws)
-    aws.cf.add_response("delete_stack", {}, dict(StackName=ARN, ClientRequestToken=ANY))
+    aws.cf.add_response("delete_stack", {}, {"StackName": ARN, "ClientRequestToken": ANY})
     describe(aws, "DELETE_IN_PROGRESS")
     missing(aws, ARN)
     assert run("destroy", "confirm", token)["result"]["status"] == "NOT_FOUND"
@@ -78,14 +79,14 @@ def test_full_lifecycle(aws):
 def inventory(aws, name="Thing"):
     aws.caller()
     describe(aws)
-    resource = dict(
-        LogicalResourceId=name,
-        ResourceType="AWS::S3::Bucket",
-        ResourceStatus="CREATE_COMPLETE",
-        LastUpdatedTimestamp=NOW,
-    )
+    resource = {
+        "LogicalResourceId": name,
+        "ResourceType": "AWS::S3::Bucket",
+        "ResourceStatus": "CREATE_COMPLETE",
+        "LastUpdatedTimestamp": NOW,
+    }
     aws.cf.add_response(
-        "list_stack_resources", dict(StackResourceSummaries=[resource]), dict(StackName=ARN)
+        "list_stack_resources", {"StackResourceSummaries": [resource]}, {"StackName": ARN}
     )
 
 
@@ -113,10 +114,17 @@ def test_no_adoption(aws):
     aws.caller()
     aws.cf.add_response(
         "describe_stacks",
-        dict(
-            Stacks=[dict(StackName=NAME, StackId=ARN, CreationTime=NOW, StackStatus="CREATE_COMPLETE")]
-        ),
-        dict(StackName=NAME),
+        {
+            "Stacks": [
+                {
+                    "StackName": NAME,
+                    "StackId": ARN,
+                    "CreationTime": NOW,
+                    "StackStatus": "CREATE_COMPLETE",
+                }
+            ]
+        },
+        {"StackName": NAME},
     )
     assert "adoption" in aws.run("plan", aws.config, ok=False)["error"]
 
@@ -225,6 +233,7 @@ def test_account_and_folder_both_required(aws):
 
 def test_example_loads(aws):
     from pathlib import Path
+
     from openci_cf import config
 
     path = Path(__file__).resolve().parents[1] / "examples/pipeline.yaml"

@@ -4,8 +4,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import boto3
-from botocore.stub import Stubber
 import pytest
+from botocore.stub import Stubber
 
 from openci_cf.cli import main
 
@@ -17,17 +17,17 @@ ARN = ROOT + "stack/example/abc-123"
 CHANGE = ROOT + "changeSet/test/def-123"
 BODY = "Resources: {}"
 NOW = datetime(2026, 1, 2, tzinfo=timezone.utc)
-DATA = dict(
-    aws_account_id=ACCOUNT,
-    aws_default_region=REGION,
-    stack_name=NAME,
-    template_body=BODY,
-    parameters={"Message": "private"},
-    output_keys=["URL"],
-    capabilities=["CAPABILITY_IAM"],
-    apply={"allow": True},
-    destroy={"allow": True},
-)
+DATA = {
+    "aws_account_id": ACCOUNT,
+    "aws_default_region": REGION,
+    "stack_name": NAME,
+    "template_body": BODY,
+    "parameters": {"Message": "private"},
+    "output_keys": ["URL"],
+    "capabilities": ["CAPABILITY_IAM"],
+    "apply": {"allow": True},
+    "destroy": {"allow": True},
+}
 
 
 @pytest.fixture
@@ -83,16 +83,16 @@ def aws(monkeypatch, tmp_path, capsys):
 
 
 def describe(aws, status="UPDATE_COMPLETE", arn=ARN, **extra):
-    stack = dict(
-        StackId=arn,
-        StackName=NAME,
-        StackStatus=status,
-        CreationTime=NOW,
-        Outputs=[
-            dict(OutputKey="URL", OutputValue="public"),
-            dict(OutputKey="Secret", OutputValue="private"),
+    stack = {
+        "StackId": arn,
+        "StackName": NAME,
+        "StackStatus": status,
+        "CreationTime": NOW,
+        "Outputs": [
+            {"OutputKey": "URL", "OutputValue": "public"},
+            {"OutputKey": "Secret", "OutputValue": "private"},
         ],
-    )
+    }
     stack.update(extra)
     aws.cf.add_response("describe_stacks", {"Stacks": [stack]}, {"StackName": arn})
 
@@ -107,8 +107,13 @@ def missing(aws, name=NAME):
 
 
 def review(aws, mode="ok"):
-    first = dict(ChangeSetId=CHANGE, StackId=ARN, Status="CREATE_COMPLETE", ExecutionStatus="AVAILABLE")
-    args = dict(StackName=ARN, ChangeSetName=CHANGE)
+    first = {
+        "ChangeSetId": CHANGE,
+        "StackId": ARN,
+        "Status": "CREATE_COMPLETE",
+        "ExecutionStatus": "AVAILABLE",
+    }
+    args = {"StackName": ARN, "ChangeSetName": CHANGE}
     if mode == "empty":
         first.update(Status="FAILED", StatusReason="No updates are to be performed.")
     elif mode == "wrong":
@@ -120,12 +125,14 @@ def review(aws, mode="ok"):
     else:
         first.update(
             Changes=[
-                dict(
-                    Type="Resource",
-                    ResourceChange=dict(
-                        Action="Add", LogicalResourceId="A", ResourceType="AWS::S3::Bucket"
-                    ),
-                )
+                {
+                    "Type": "Resource",
+                    "ResourceChange": {
+                        "Action": "Add",
+                        "LogicalResourceId": "A",
+                        "ResourceType": "AWS::S3::Bucket",
+                    },
+                }
             ],
             NextToken="next",
         )
@@ -134,15 +141,15 @@ def review(aws, mode="ok"):
         args = dict(args, NextToken="next")
         second = {k: v for k, v in first.items() if k != "NextToken"}
         second["Changes"] = [
-            dict(
-                Type="Resource",
-                ResourceChange=dict(
-                    Action="Modify",
-                    Replacement="True",
-                    LogicalResourceId="B",
-                    ResourceType="AWS::S3::Bucket",
-                ),
-            )
+            {
+                "Type": "Resource",
+                "ResourceChange": {
+                    "Action": "Modify",
+                    "Replacement": "True",
+                    "LogicalResourceId": "B",
+                    "ResourceType": "AWS::S3::Bucket",
+                },
+            }
         ]
         aws.cf.add_response("describe_change_set", second, args)
 
@@ -155,19 +162,19 @@ def preview(aws, op="CREATE", mode="ok"):
         missing(aws)
     else:
         describe(aws)
-    aws.cf.add_response("validate_template", {}, dict(TemplateBody=BODY))
+    aws.cf.add_response("validate_template", {}, {"TemplateBody": BODY})
     aws.cf.add_response(
         "create_change_set",
-        dict(StackId=ARN, Id=CHANGE),
-        dict(
-            StackName=NAME if op == "CREATE" else ARN,
-            ChangeSetType=op,
-            ChangeSetName=ANY,
-            ClientToken=ANY,
-            TemplateBody=BODY,
-            Capabilities=["CAPABILITY_IAM"],
-            Parameters=[dict(ParameterKey="Message", ParameterValue="private")],
-        ),
+        {"StackId": ARN, "Id": CHANGE},
+        {
+            "StackName": NAME if op == "CREATE" else ARN,
+            "ChangeSetType": op,
+            "ChangeSetName": ANY,
+            "ClientToken": ANY,
+            "TemplateBody": BODY,
+            "Capabilities": ["CAPABILITY_IAM"],
+            "Parameters": [{"ParameterKey": "Message", "ParameterValue": "private"}],
+        },
     )
     review(aws, mode)
 
@@ -184,19 +191,19 @@ def execute(aws, status="CREATE_COMPLETE"):
         "before-parameter-build.cloudformation.ExecuteChangeSet", capture
     )
     aws.cf.add_response(
-        "execute_change_set", {}, dict(StackName=ARN, ChangeSetName=CHANGE, ClientRequestToken=ANY)
+        "execute_change_set", {}, {"StackName": ARN, "ChangeSetName": CHANGE, "ClientRequestToken": ANY}
     )
-    event = dict(
-        StackId=ARN,
-        StackName=NAME,
-        EventId="e",
-        PhysicalResourceId=ARN,
-        ResourceType="AWS::CloudFormation::Stack",
-        Timestamp=NOW,
-        ResourceStatus="UPDATE_COMPLETE",
-        ClientRequestToken="previous",
-    )
-    aws.cf.add_response("describe_stack_events", dict(StackEvents=[event]), dict(StackName=ARN))
+    event = {
+        "StackId": ARN,
+        "StackName": NAME,
+        "EventId": "e",
+        "PhysicalResourceId": ARN,
+        "ResourceType": "AWS::CloudFormation::Stack",
+        "Timestamp": NOW,
+        "ResourceStatus": "UPDATE_COMPLETE",
+        "ClientRequestToken": "previous",
+    }
+    aws.cf.add_response("describe_stack_events", {"StackEvents": [event]}, {"StackName": ARN})
     current = dict(event, EventId="new", ResourceStatus=status)
 
     def correlate(parsed, **kwargs):
@@ -207,10 +214,10 @@ def execute(aws, status="CREATE_COMPLETE"):
         "after-call.cloudformation.DescribeStackEvents", correlate
     )
     aws.cf.add_response(
-        "describe_stack_events", dict(StackEvents=[], NextToken="more"), dict(StackName=ARN)
+        "describe_stack_events", {"StackEvents": [], "NextToken": "more"}, {"StackName": ARN}
     )
     aws.cf.add_response(
-        "describe_stack_events", dict(StackEvents=[current]), dict(StackName=ARN, NextToken="more")
+        "describe_stack_events", {"StackEvents": [current]}, {"StackName": ARN, "NextToken": "more"}
     )
     if status in ("CREATE_COMPLETE", "UPDATE_COMPLETE"):
         describe(aws, status)

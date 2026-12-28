@@ -72,7 +72,7 @@ class Registry:
 
     def history(self):
         return [
-            dict(run_id=r, target=t, state=s)
+            {"run_id": r, "target": t, "state": s}
             for r, t, s in self.db.execute(
                 "SELECT id,target,state FROM runs ORDER BY rowid DESC LIMIT 100"
             )
@@ -180,7 +180,7 @@ class Registry:
                 self.db.execute(
                     "UPDATE runs SET token=?,expires=? WHERE id=?", (digest(token), expires, value)
                 )
-                return dict(run_id=value, confirm=token, expires=expires, plan=run["plan"])
+                return {"run_id": value, "confirm": token, "expires": expires, "plan": run["plan"]}
             self.db.execute(
                 "UPDATE runs SET token=NULL,state=? WHERE id=?",
                 ("submitting" if remote else "executing", value),

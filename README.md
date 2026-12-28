@@ -164,7 +164,7 @@ There is no distributed lock across separate journals.
 * [OpenCI-TF mapping](docs/MAPPING.md) identifies implemented behavior and gaps.
 
 ```bash
-python -m pip install build 'setuptools>=68' wheel pytest boto3 PyYAML 'moto[dynamodb,s3,sts]>=5.1,<6'
+python -m pip install -r requirements-ci.txt
 scripts/check.sh
 python -m pip install dist/openci_cf-0.1.0-py3-none-any.whl
 ```

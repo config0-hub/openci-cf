@@ -1,11 +1,11 @@
 """Drive the installed wheel across processes using only loopback AWS Query endpoints."""
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
-from pathlib import Path
 import subprocess
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs
 
 ACCOUNT = "123456789012"
@@ -85,22 +85,28 @@ def smoke():
         server.actions = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         endpoint = f"http://127.0.0.1:{server.server_port}"
-        env = dict(
-            PATH=os.environ["PATH"],
-            AWS_ACCESS_KEY_ID="test",
-            AWS_SECRET_ACCESS_KEY="test",
-            AWS_CONFIG_FILE="/dev/null",
-            AWS_SHARED_CREDENTIALS_FILE="/dev/null",
-            AWS_EC2_METADATA_DISABLED="true",
-            AWS_MAX_ATTEMPTS="1",
-            AWS_ENDPOINT_URL=endpoint,
-            OPENCI_CF_DB=str(Path.cwd() / "smoke.sqlite"),
-            OPENCI_CF_ENABLE_APPLY=ACCOUNT,
-        )
+        env = {
+            "PATH": os.environ["PATH"],
+            "AWS_ACCESS_KEY_ID": "test",
+            "AWS_SECRET_ACCESS_KEY": "test",
+            "AWS_CONFIG_FILE": "/dev/null",
+            "AWS_SHARED_CREDENTIALS_FILE": "/dev/null",
+            "AWS_EC2_METADATA_DISABLED": "true",
+            "AWS_MAX_ATTEMPTS": "1",
+            "AWS_ENDPOINT_URL": endpoint,
+            "OPENCI_CF_DB": str(Path.cwd() / "smoke.sqlite"),
+            "OPENCI_CF_ENABLE_APPLY": ACCOUNT,
+        }
 
         def run(*args, token=None):
             result = subprocess.run(
-                ["openci-cf", *args], input=token, env=env, text=True, capture_output=True, timeout=45
+                ["openci-cf", *args],
+                input=token,
+                check=False,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=45,
             )
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)

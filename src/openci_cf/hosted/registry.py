@@ -12,7 +12,6 @@ from botocore.exceptions import ClientError
 from ..cloudformation import require
 from .github import digest
 
-
 STATUS_RANK = {
     "accepted": 0,
     "preparing": 1,
@@ -37,7 +36,7 @@ class Registry:
         self.table = boto3.resource("dynamodb").Table(os.environ["REGISTRY"])
 
     def get(self, pk, sk="meta"):
-        item = self.table.get_item(Key=dict(pk=pk, sk=sk), ConsistentRead=True).get("Item")
+        item = self.table.get_item(Key={"pk": pk, "sk": sk}, ConsistentRead=True).get("Item")
         # No fractional values are written to the registry.
         return json.loads(json.dumps(item, default=int))
 
@@ -45,10 +44,10 @@ class Registry:
         revision = row.get("revision", 0)
         condition = {"ConditionExpression": "attribute_not_exists(pk)"}
         if revision:
-            condition = dict(
-                ConditionExpression="revision = :expected",
-                ExpressionAttributeValues={":expected": revision},
-            )
+            condition = {
+                "ConditionExpression": "revision = :expected",
+                "ExpressionAttributeValues": {":expected": revision},
+            }
         now = int(time.time())
         if consume:
             condition["ConditionExpression"] += " AND #used = :unused AND expires_at > :now"
@@ -119,7 +118,7 @@ class Registry:
 
     def lock(self, run, identity):
         pk = "stack#" + identity
-        target = self.get(pk) or dict(pk=pk, sk="meta")
+        target = self.get(pk) or {"pk": pk, "sk": "meta"}
         require("owner" not in target, "Target busy")
         target.update(owner=run["run_id"])
         self.put(target, lock_run=run)

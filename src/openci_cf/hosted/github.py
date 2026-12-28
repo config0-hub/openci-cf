@@ -48,7 +48,7 @@ def command(body):
         args.pop(0)
     if mutation and args[:1] == ["confirm"]:
         require(len(args) == 2 and re.fullmatch("[0-9a-f]{8}", args[1]), "Invalid confirmation")
-        return dict(action=action, confirm=args[1])
+        return {"action": action, "confirm": args[1]}
     if args[:1] == ["pipeline"]:
         if mutation:
             if len(args) == 2:
@@ -57,11 +57,11 @@ def command(body):
                 len(args) == 4 and args[2] == "step" and re.fullmatch("[1-9][0-9]?", args[3]),
                 "Invalid step",
             )
-            return dict(action=action, pipeline=path(args[1]), pipeline_step=int(args[3]))
+            return {"action": action, "pipeline": path(args[1]), "pipeline_step": int(args[3])}
         require(len(args) == 2, "Invalid pipeline")
-        return dict(action=action, pipeline=path(args[1]))
+        return {"action": action, "pipeline": path(args[1])}
     require(len(args) == 1 and (not mutation or "," not in args[0]), "Expected folder")
-    return dict(action=action, folders=folders(args[0].split(",")))
+    return {"action": action, "folders": folders(args[0].split(","))}
 
 
 class DataLoader(config.Loader):

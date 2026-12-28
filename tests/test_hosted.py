@@ -9,9 +9,9 @@ import os
 import runpy
 import shlex
 import subprocess
-import venv
 import sys
 import time
+import venv
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,23 +45,23 @@ class FakeStack:
         if self.status is None:
             assert StackName == self.name
             raise ClientError(
-                dict(
-                    Error={
+                {
+                    "Error": {
                         "Code": "ValidationError",
                         "Message": f"Stack with id {self.name} does not exist",
                     }
-                ),
+                },
                 "DescribeStacks",
             )
         assert StackName == self.arn
         return {
             "Stacks": [
-                dict(
-                    StackId=self.arn,
-                    StackName=self.name,
-                    StackStatus=self.status,
-                    Outputs=[dict(OutputKey="URL", OutputValue="sensitive-output")],
-                )
+                {
+                    "StackId": self.arn,
+                    "StackName": self.name,
+                    "StackStatus": self.status,
+                    "Outputs": [{"OutputKey": "URL", "OutputValue": "sensitive-output"}],
+                }
             ]
         }
 
@@ -69,21 +69,21 @@ class FakeStack:
         assert TemplateBody == DATA["template_body"]
 
     def create_change_set(self, **kwargs):
-        assert kwargs["Parameters"] == [dict(ParameterKey="Message", ParameterValue="private")]
+        assert kwargs["Parameters"] == [{"ParameterKey": "Message", "ParameterValue": "private"}]
         self.op = kwargs["ChangeSetType"]
         if self.op == "CREATE":
             self.status = "REVIEW_IN_PROGRESS"
-        return dict(StackId=self.arn, Id=CHANGE)
+        return {"StackId": self.arn, "Id": CHANGE}
 
     def describe_change_set(self, **kwargs):
-        assert kwargs == dict(StackName=self.arn, ChangeSetName=CHANGE)
-        return dict(
-            StackId=self.arn,
-            ChangeSetId=CHANGE,
-            Status="CREATE_COMPLETE",
-            ExecutionStatus="AVAILABLE",
-            Changes=[dict(ResourceChange=dict(Action="Add", LogicalResourceId="Demo"))],
-        )
+        assert kwargs == {"StackName": self.arn, "ChangeSetName": CHANGE}
+        return {
+            "StackId": self.arn,
+            "ChangeSetId": CHANGE,
+            "Status": "CREATE_COMPLETE",
+            "ExecutionStatus": "AVAILABLE",
+            "Changes": [{"ResourceChange": {"Action": "Add", "LogicalResourceId": "Demo"}}],
+        }
 
     def execute_change_set(self, StackName, ChangeSetName, ClientRequestToken):
         assert StackName == self.arn and ChangeSetName == CHANGE
@@ -92,38 +92,38 @@ class FakeStack:
         self.status = self.op + "_COMPLETE"
 
     def describe_stack_events(self, StackName):
-        return dict(
-            StackEvents=[
-                dict(
-                    StackId=self.arn,
-                    PhysicalResourceId=self.arn,
-                    ResourceType="AWS::CloudFormation::Stack",
-                    ResourceStatus=self.status,
-                    ClientRequestToken=self.token,
-                )
+        return {
+            "StackEvents": [
+                {
+                    "StackId": self.arn,
+                    "PhysicalResourceId": self.arn,
+                    "ResourceType": "AWS::CloudFormation::Stack",
+                    "ResourceStatus": self.status,
+                    "ClientRequestToken": self.token,
+                }
             ]
-        )
+        }
 
     def detect_stack_drift(self, StackName):
         assert StackName == self.arn
         return {"StackDriftDetectionId": "abc"}
 
     def describe_stack_drift_detection_status(self, StackDriftDetectionId):
-        return dict(
-            StackId=self.arn,
-            StackDriftDetectionId="abc",
-            DetectionStatus="DETECTION_COMPLETE",
-            StackDriftStatus="DRIFTED",
-        )
+        return {
+            "StackId": self.arn,
+            "StackDriftDetectionId": "abc",
+            "DetectionStatus": "DETECTION_COMPLETE",
+            "StackDriftStatus": "DRIFTED",
+        }
 
     def list_stack_resources(self, StackName):
         return {
             "StackResourceSummaries": [
-                dict(
-                    LogicalResourceId="Demo",
-                    ResourceType="AWS::S3::Bucket",
-                    ResourceStatus="CREATE_COMPLETE",
-                )
+                {
+                    "LogicalResourceId": "Demo",
+                    "ResourceType": "AWS::S3::Bucket",
+                    "ResourceStatus": "CREATE_COMPLETE",
+                }
             ]
         }
 
@@ -162,15 +162,15 @@ class Harness:
             TableName="runs",
             BillingMode="PAY_PER_REQUEST",
             AttributeDefinitions=[
-                dict(AttributeName=k, AttributeType="S") for k in ("pk", "sk", "gsi1pk", "gsi1sk")
+                {"AttributeName": k, "AttributeType": "S"} for k in ("pk", "sk", "gsi1pk", "gsi1sk")
             ],
             KeySchema=self.schema(""),
             GlobalSecondaryIndexes=[
-                dict(
-                    IndexName="repo_created",
-                    KeySchema=self.schema("gsi1"),
-                    Projection=dict(ProjectionType="ALL"),
-                )
+                {
+                    "IndexName": "repo_created",
+                    "KeySchema": self.schema("gsi1"),
+                    "Projection": {"ProjectionType": "ALL"},
+                }
             ],
         )
         self.keys = {}
@@ -195,7 +195,9 @@ class Harness:
 
     @staticmethod
     def schema(prefix):
-        return [dict(AttributeName=prefix + k, KeyType=t) for k, t in (("pk", "HASH"), ("sk", "RANGE"))]
+        return [
+            {"AttributeName": prefix + k, "KeyType": t} for k, t in (("pk", "HASH"), ("sk", "RANGE"))
+        ]
 
     def encrypt(self, env, key):
         assert key == "kms" and env["AWS_ACCESS_KEY_ID"] == "target"
@@ -207,20 +209,20 @@ class Harness:
         if path.startswith("collaborators/"):
             return {"permission": "write"}
         if path == "pulls/7":
-            repo = dict(full_name=self.settings["repo"])
-            return dict(
-                state="open",
-                head=dict(sha=self.head, repo=repo),
-                base=dict(ref="main", repo=repo),
-                user=dict(login="author"),
-            )
+            repo = {"full_name": self.settings["repo"]}
+            return {
+                "state": "open",
+                "head": {"sha": self.head, "repo": repo},
+                "base": {"ref": "main", "repo": repo},
+                "user": {"login": "author"},
+            }
         if path.startswith("pulls/7/reviews"):
             return [
-                dict(
-                    state="APPROVED" if self.approved else "DISMISSED",
-                    commit_id=self.head,
-                    user=dict(login="reviewer"),
-                )
+                {
+                    "state": "APPROVED" if self.approved else "DISMISSED",
+                    "commit_id": self.head,
+                    "user": {"login": "reviewer"},
+                }
             ]
         if path == "issues/7/comments":
             self.comments.append(body["body"])
@@ -228,21 +230,24 @@ class Harness:
         assert path.startswith("contents/") and path.endswith("?ref=" + SHA)
         data = dict(self.data, stack_name="other") if path.startswith("contents/other/") else self.data
         blob = json.dumps(self.pipeline if "pipelines/" in path else data).encode()
-        return dict(
-            type="file", size=len(blob), encoding="base64", content=base64.b64encode(blob).decode()
-        )
+        return {
+            "type": "file",
+            "size": len(blob),
+            "encoding": "base64",
+            "content": base64.b64encode(blob).decode(),
+        }
 
     def aws(self, service, **kwargs):
         if service == "secretsmanager":
             return SimpleNamespace(
-                get_secret_value=lambda **k: dict(SecretString=json.dumps(self.settings))
+                get_secret_value=lambda **k: {"SecretString": json.dumps(self.settings)}
             )
         if service == "stepfunctions":
             return SimpleNamespace(start_execution=self.start)
         if service == "sts":
             return SimpleNamespace(
                 assume_role=self.assume,
-                get_caller_identity=lambda: dict(Account=self.account, Arn=self.role),
+                get_caller_identity=lambda: {"Account": self.account, "Arn": self.role},
             )
         if service == "lambda":
             return SimpleNamespace(invoke=self.invoke)
@@ -257,22 +262,27 @@ class Harness:
         assert kwargs["ExternalId"] == "external"
         self.assumes.append(kwargs["RoleArn"])
         self.role = f"arn:aws:sts::{ACCOUNT}:assumed-role/{kwargs['RoleArn'].split('/')[-1]}/{kwargs['RoleSessionName']}"
-        return dict(
-            Credentials=dict(AccessKeyId="target", SecretAccessKey="secret", SessionToken="session")
-        )
+        return {
+            "Credentials": {
+                "AccessKeyId": "target",
+                "SecretAccessKey": "secret",
+                "SessionToken": "session",
+            }
+        }
 
     def invoke(self, Payload, **kwargs):
         payload = json.loads(Payload)
         assert len(payload) == 8
         self.requests.append(payload)
-        ack = self.ack or dict(
-            status="ok", trigger_id="bad" if self.invalid_ack else payload["trigger_id"]
-        )
-        return dict(StatusCode=200, Payload=io.BytesIO(json.dumps(ack).encode()))
+        ack = self.ack or {
+            "status": "ok",
+            "trigger_id": "bad" if self.invalid_ack else payload["trigger_id"],
+        }
+        return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(ack).encode())}
 
     def start(self, stateMachineArn, name, input):
         if stateMachineArn == "outer":
-            assert json.loads(input) == dict(run_id=name)
+            assert json.loads(input) == {"run_id": name}
             self.outer[name] = input
         else:
             assert stateMachineArn == "inner"
@@ -281,7 +291,7 @@ class Harness:
             assert payload["sfn_timeout_seconds"] == 2250 and payload["build_timeout_minutes"] == 31
             assert payload["timeout_seconds"] == "1650"
             self.requests.append(payload)
-        return dict(executionArn="arn:aws:states:execution:" + name)
+        return {"executionArn": "arn:aws:states:execution:" + name}
 
     def engine(self, payload):
         trigger = payload["trigger_id"]
@@ -305,62 +315,62 @@ class Harness:
             sys.modules.pop("cloudformation", None)
             assert stopped.value.code == self.runner_exit, out.getvalue()
         status = "failed" if self.runner_exit else "succeeded"
-        result = dict(
-            trigger_id=trigger,
-            status=status,
-            steps=[
-                dict(
-                    step_name="step-0",
-                    duration_seconds=1,
-                    status=status,
-                    exit_code=self.runner_exit,
-                    output=out.getvalue(),
-                )
+        result = {
+            "trigger_id": trigger,
+            "status": status,
+            "steps": [
+                {
+                    "step_name": "step-0",
+                    "duration_seconds": 1,
+                    "status": status,
+                    "exit_code": self.runner_exit,
+                    "output": out.getvalue(),
+                }
             ],
-        )
+        }
         self.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(result).encode())
         self.result = result
 
     def api(self, action="plan", **override):
-        body = dict(
-            trigger_id="demo",
-            commit_hash=SHA,
-            action=action,
-            folder_mode="explicit",
-            folders=[FOLDER],
-            idempotency_key="idempotent-" + action,
-        )
+        body = {
+            "trigger_id": "demo",
+            "commit_hash": SHA,
+            "action": action,
+            "folder_mode": "explicit",
+            "folders": [FOLDER],
+            "idempotency_key": "idempotent-" + action,
+        }
         body.update(override)
-        return dict(
-            routeKey="POST /runs",
-            body=json.dumps(body),
-            requestContext=dict(authorizer=dict(iam=dict(userArn=ROLE))),
-        )
+        return {
+            "routeKey": "POST /runs",
+            "body": json.dumps(body),
+            "requestContext": {"authorizer": {"iam": {"userArn": ROLE}}},
+        }
 
     def hook(self, text):
         self.comment_id += 1
-        actor = dict(login="ci-service")
+        actor = {"login": "ci-service"}
         raw = json.dumps(
-            dict(
-                action="created",
-                repository=dict(full_name=self.settings["repo"]),
-                issue=dict(number=7, pull_request={}),
-                sender=actor,
-                comment=dict(
-                    id=self.comment_id,
-                    user=actor,
-                    body=text,
-                    created_at=datetime.now(timezone.utc).isoformat(),
-                ),
-            )
+            {
+                "action": "created",
+                "repository": {"full_name": self.settings["repo"]},
+                "issue": {"number": 7, "pull_request": {}},
+                "sender": actor,
+                "comment": {
+                    "id": self.comment_id,
+                    "user": actor,
+                    "body": text,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            }
         ).encode()
         signature = hmac.digest(b"s" * 32, raw, "sha256").hex()
-        return dict(
-            routeKey="POST /webhook",
-            headers={"X-Hub-Signature-256": "sha256=" + signature, "X-GitHub-Event": "issue_comment"},
-            isBase64Encoded=True,
-            body=base64.b64encode(raw).decode(),
-        )
+        return {
+            "routeKey": "POST /webhook",
+            "headers": {"X-Hub-Signature-256": "sha256=" + signature, "X-GitHub-Event": "issue_comment"},
+            "isBase64Encoded": True,
+            "body": base64.b64encode(raw).decode(),
+        }
 
     def accept(self, event):
         response = ingress.handler(event, None)
@@ -395,19 +405,19 @@ class Harness:
 
 @pytest.fixture
 def host(monkeypatch, tmp_path):
-    for key, value in dict(
-        AWS_DEFAULT_REGION=REGION,
-        REGISTRATION="secret",
-        REGISTRY="runs",
-        WORKFLOW="outer",
-        PACKAGE_BUCKET="packaging",
-        DONE_BUCKET="results",
-        ENGINE_INIT="init",
-        PREVIEW_ROLE_ARN=f"arn:aws:iam::{ACCOUNT}:role/cf-preview",
-        EXECUTE_ROLE_ARN=f"arn:aws:iam::{ACCOUNT}:role/cf-execute",
-        ENGINE_CODEBUILD_STATE_MACHINE_ARN="inner",
-        OPENCI_CF_KMS_KEY="kms",
-    ).items():
+    for key, value in {
+        "AWS_DEFAULT_REGION": REGION,
+        "REGISTRATION": "secret",
+        "REGISTRY": "runs",
+        "WORKFLOW": "outer",
+        "PACKAGE_BUCKET": "packaging",
+        "DONE_BUCKET": "results",
+        "ENGINE_INIT": "init",
+        "PREVIEW_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:role/cf-preview",
+        "EXECUTE_ROLE_ARN": f"arn:aws:iam::{ACCOUNT}:role/cf-execute",
+        "ENGINE_CODEBUILD_STATE_MACHINE_ARN": "inner",
+        "OPENCI_CF_KMS_KEY": "kms",
+    }.items():
         monkeypatch.setenv(key, value)
     with mock_aws():
         yield Harness(monkeypatch, tmp_path)
@@ -529,13 +539,13 @@ def test_corrupt_proof(host):
     h.run(h.api())
     step = h.result["steps"][0]
     for bad in [
-        dict(trigger_id="other"),
-        dict(status="failed"),
-        dict(error="leak"),
-        dict(steps=[]),
-        dict(steps=[dict(step, exit_code=1)]),
-        dict(steps=[dict(step, output=step["output"] * 2)]),
-        dict(steps=[dict(step, output=step["output"].replace(ACCOUNT, "111111111111"))]),
+        {"trigger_id": "other"},
+        {"status": "failed"},
+        {"error": "leak"},
+        {"steps": []},
+        {"steps": [dict(step, exit_code=1)]},
+        {"steps": [dict(step, output=step["output"] * 2)]},
+        {"steps": [dict(step, output=step["output"].replace(ACCOUNT, "111111111111"))]},
     ]:
         with pytest.raises((Failure, ValueError)):
             transport.proof(h.row, dict(h.result, **bad))
@@ -570,8 +580,12 @@ def test_partial_create_and_failed_engine(host):
     raw = dict(
         h.result, status="failed", steps=[dict(marker, status="failed", output=preview, exit_code=1)]
     )
-    assert transport.proof(h.row, raw) == dict(status="failed", stack_id=ARN, install_unconfirmed=True)
-    assert transport.proof(h.row, dict(raw, steps=[], error="error")) == dict(status="failed")
+    assert transport.proof(h.row, raw) == {
+        "status": "failed",
+        "stack_id": ARN,
+        "install_unconfirmed": True,
+    }
+    assert transport.proof(h.row, dict(raw, steps=[], error="error")) == {"status": "failed"}
     with pytest.raises(Failure):
         transport.proof(h.row, dict(raw, steps=[dict(raw["steps"][0], output=preview + "\n" + preview)]))
 
@@ -628,7 +642,7 @@ def test_engine_pythonpath(host):
     h.run("cf apply " + FOLDER)
     h.run("cf apply confirm " + h.token())
     clean = h.tmp / "clean"
-    venv.EnvBuilder(with_pip=False).create(clean)
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(clean)
     for request in h.requests:
         (command,) = json.loads(base64.b64decode(request["commands_b64"]))
         env = next(

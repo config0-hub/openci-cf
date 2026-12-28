@@ -22,7 +22,7 @@ HTTP server. They require no AWS account or GitHub token.
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install build 'setuptools>=68' wheel pytest boto3 PyYAML ruff 'moto[dynamodb,s3,sts]>=5.1,<6' cfn-lint
+python -m pip install -r requirements-ci.txt
 ruff check src tests
 cfn-lint infra/*.yaml
 python -m pytest -q tests/test_hosted.py
@@ -30,11 +30,22 @@ scripts/check.sh
 scripts/package-hosted.sh
 ```
 
-The last two commands build the source distribution, installed wheel and
+CI pins the test, build and lint tools in [requirements-ci.txt](../requirements-ci.txt).
+Use the virtual environment's Ruff 0.17.8 with its full default checks. For a
+clean local lint check run `mkdir -p .build/clean` and
+`HOME="$PWD/.build/clean" XDG_CONFIG_HOME="$PWD/.build/clean" .venv/bin/ruff check src tests`.
+Python 3.12 also installs the pinned CloudFormation linter.
+
+The last two build commands produce the source distribution, installed wheel and
 `dist/hosted.zip`. The tests invoke the handlers in workflow order, intercept
 SOPS and the engine, execute the actual ZIP runner with fake AWS responses,
 and check the registry and PR comments. They exercise pending markers, both
 dispatch lanes, token reuse, changed heads, two checkpoints and reverse deletion.
+A subprocess test also decodes the plan and mutation commands and runs them in
+an empty virtual environment with engine dependencies supplied via `PYTHONPATH`.
+It verifies that missing credentials yield a controlled result. Fault tests cover
+interrupted waits, concurrent lock acquisition, lost terminal writes, explicit
+rejections, ambiguous submissions and output validation after CREATE.
 They do not substitute for a deployed IAM, Step Functions, GitHub or KMS test.
 
 ## Operator installation
@@ -65,7 +76,9 @@ before deployment. Use a dedicated test account first.
    Set `CodeBucket`, `CodeKey`, `RegistrationSecretArn`, `PackageBucket`, `DoneBucket`,
    `SopsKeyArn`, `EngineInitArn`, `EngineCodeBuildArn`, `PreviewRoleArn` and
    `ExecuteRoleArn`. The last two must match the prospective target roles in
-   the secret. Both Lambda functions use the same ZIP with separate IAM roles.
+   the secret. The controller compares both registered lanes with the deployed
+   ARNs before assuming either role. The ingress, controller and terminal-event
+   finalizer share a ZIP and have separate IAM roles.
    Use a new code key for upgrades. Drain runs before updates or deletion.
 4. Create the dedicated roles in the target account. For the repository's
    `examples/demo`, deploy [demo-roles.yaml](../infra/demo-roles.yaml) in the
@@ -143,6 +156,13 @@ including serial groups. All must succeed. Each mutation handles one folder,
 in flattened order, or reversed for `cf plan --destroy pipeline demo` and
 `cf destroy pipeline demo step N`. The first step defaults to 1. Progress is
 scoped to trigger, repository, PR, head, action, name and pipeline digest.
+For each earlier folder, the current stack record must still identify the
+successful confirmation and its exact ARN. The gate checks the terminal run
+and folder, input digest, checkpoint position and sequence of predecessor IDs.
+A replacement, opposite mutation, missing terminal success or expired history
+invalidates that checkpoint and its successors. After a fresh full plan you
+can restart at step 1 on the same head. Deployments upgrading from count-only
+checkpoints must replan and restart at step 1.
 Use separate plans when resources must exist before downstream previews can run.
 `cf drift pipeline demo` and `cf report pipeline demo` use the same folder list.
 
@@ -153,7 +173,10 @@ cannot authorize a change. Pending CREATE reviews can be reopened with the
 same AWS inputs. Intent lasts 600 seconds and carries an eight-character
 hex token visible in the PR. Authorization still requires a signed fresh event
 from an allowed operator. Each confirmation consumes the token conditionally
-before a Step Functions pause of at least 15 seconds for apply or 60 for destroy.
+while it is valid, before a Step Functions pause of at least 15 seconds for apply
+or 60 for destroy. Expiry during the pause does not revoke an already consumed
+token. The controller verifies ownership by the same confirmation run, elapsed
+grace, current PR, approval, plan freshness and all target gates before dispatch.
 Closing the PR or revoking the gate during grace blocks dispatch at recheck.
 Later changes can still race a dispatched job. Execution verifies the change
 set again in AWS. Deletion rechecks the exact ARN and inventory. It cannot
@@ -211,7 +234,8 @@ of TF's settings table. It does not supply a TF add-on registration or token sto
 Every execution uses fresh STS credentials checked against target account and
 assumed-role session in both controller and runner. Only the trusted runner,
 CloudFormation module and SOPS/KMS-encrypted environment enter the ZIP. The
-eight engine fields follow the TF payload. Reads use RequestResponse init-job
+fixed command `python3 -s runner.py` preserves the engine's `PYTHONPATH`
+for boto3 under `/opt/engine`. The eight engine fields follow the TF payload. Reads use RequestResponse init-job
 with Lambda up to 800 seconds and CodeBuild above that. Mutations start the
 CodeBuild machine directly with string fields, derived numeric timeouts and a
 unique execution name. Acknowledgement never proves completion. The workflow
@@ -221,6 +245,19 @@ CREATE and UPDATE depend on the worker's token-matched stack event and final
 read, except a stable no-change update. Delete requires exact absence or
 DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
 
+* The controller records `dispatch_possible=true` just before sending an
+  engine request. STS, packaging and upload failures release the lock. The
+  exact init-job refusal `{"status":"error","errors":["…"]}` and definite
+  first-attempt client rejections also release it. A singular `error`,
+  malformed acknowledgment, timeout or ambiguous duplicate execution keeps
+  the lock until reconciliation.
+* A scoped EventBridge rule invokes the finalizer for ABORTED, FAILED and
+  TIMED_OUT Step Functions executions, including a stop during grace. It
+  verifies the workflow and execution ARN, records infrastructure_error for
+  unfinished runs and releases only undispatched or settled targets. Duplicate
+  events preserve terminal outcomes and cannot release another run's locks.
+  Event delivery can be delayed or missed. Check the actual execution and
+  registry before proceeding. A stopped workflow does not cancel an engine job.
 * Inspect the run, folder and `stack#<identity>/meta` rows and Step Functions
   execution by run ID. Preserve evidence. A missing or malformed answer, lost
   acknowledgement or interrupted dispatch can retain an owner lock. Never
@@ -231,10 +268,15 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   no automated takeover, rollback, change-set cleanup or unconfirmed adoption.
 * A deleted target keeps its historical ARN as a tombstone for subsequent
   pipeline destroy previews. Remove stale ARN echoes before a new CREATE.
-  A pending CREATE with different inputs needs explicit cleanup or recovery.
-  Inspect partial failures before proceeding. The table is retained on stack
+  For a pending CREATE the runner describes the recorded ARN. It reuses a
+  change set only in REVIEW_IN_PROGRESS with the same inputs and a verified
+  executable review. Different inputs in that state need explicit cleanup.
+  If CREATE completed but output validation failed, correct the requested keys
+  and plan again. A stable stack gets a fresh UPDATE preview on the same ARN.
+  This does not grant credit for the failed confirmation. Inspect partial
+  failures before proceeding. The table is retained on stack
   deletion. Run, folder and intent history expire via DynamoDB TTL after 90 days.
-  Stack identities and checkpoint progress persist.
+  Stack identities persist. Checkpoint credit requires retained run evidence.
 * The initial release uses polling, one attempt per folder and bounded reviews.
   Job JSON must be under 120,000 bytes and review JSON under 90,000 characters.
   A combined PR review at or above 60,000 characters fails closed. Split large
