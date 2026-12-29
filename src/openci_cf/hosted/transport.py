@@ -42,11 +42,18 @@ def preview_session(job):
             "report": ["cloudformation:DescribeStacks"],
             "plan_destroy": ["cloudformation:DescribeStacks", "cloudformation:ListStackResources"],
         }[action]
-        stack = f"arn:aws:cloudformation:{job['region']}:{job['account']}:stack/{job['name']}/*"
+        regional = f"arn:aws:cloudformation:{job['region']}"
+        resources = [f"{regional}:{job['account']}:stack/{job['name']}/*"]
+        if action == "plan":
+            # CreateChangeSet also checks each AWS-managed transform used by the template.
+            resources.append(f"{regional}:aws:transform/*")
         limits["Policy"] = json.dumps(
             {
                 "Version": "2012-10-17",
-                "Statement": [{"Effect": "Allow", "Action": actions, "Resource": stack}],
+                "Statement": [
+                    {"Effect": "Allow", "Action": actions, "Resource": resource}
+                    for resource in resources
+                ],
             }
         )
     return limits

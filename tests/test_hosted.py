@@ -268,6 +268,7 @@ class Harness:
 
     def assume(self, **kwargs):
         assert kwargs["ExternalId"] == "external"
+        self.session = kwargs
         self.assumes.append(kwargs["RoleArn"])
         self.role = f"arn:aws:sts::{ACCOUNT}:assumed-role/{kwargs['RoleArn'].split('/')[-1]}/{kwargs['RoleSessionName']}"
         return {
@@ -450,6 +451,8 @@ def test_api_and_pr_lifecycle(host):
     assert intent["pipeline_step"] == 1 and intent["command_comment_id"] == 3
     confirmed = h.run("cf apply confirm " + token)
     assert h.stack.called == "CREATE" and h.now >= 15
+    assert h.session["RoleArn"] == h.settings["roles"]["execute"]
+    assert not {"Policy", "PolicyArns"}.intersection(h.session)
     assert confirmed["step_index"] == 1 and "pipeline_step" not in confirmed
     assert h.db.get("intent#" + token)["used"] is True
     h.run("cf apply confirm " + token, "failed")
@@ -1684,9 +1687,90 @@ def test_lane_swap(host):
     assert not h.assumes
 
 
+def allows(statements, action, resource=ARN):
+    for statement in statements:
+        pattern = (
+            statement["Resource"]
+            .replace("${AWS::AccountId}", ACCOUNT)
+            .replace("${AWS::Region}", REGION)
+            .replace("${TargetName}", NAME)
+        )
+        actions = statement["Action"]
+        if isinstance(actions, str):
+            actions = [actions]
+        if fnmatchcase(resource, pattern) and any(
+            fnmatchcase(action.lower(), item.lower()) for item in actions
+        ):
+            assert statement["Effect"] == "Allow" and "Condition" not in statement
+            return True
+    return False
+
+
+def session_statements(session):
+    from moto.iam.aws_managed_policies import aws_managed_policies_data
+
+    statements = json.loads(session.get("Policy", '{"Statement":[]}'))["Statement"]
+    for entry in session.get("PolicyArns", []):
+        assert entry == {"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}
+        managed = json.loads(aws_managed_policies_data)["ReadOnlyAccess"]["Document"]
+        statements.extend(managed["Statement"])
+    assert statements, "unrestricted target session"
+    return statements
+
+
+@pytest.mark.parametrize(
+    "transform,granted",
+    [
+        ("AWS::Serverless-2016-10-31", True),
+        ({"Name": "AWS::Include", "Parameters": {"Location": "s3://example/snippet"}}, True),
+        ("AWS::Serverless-2016-10-31", False),
+    ],
+    ids=["sam", "include", "missing-role-grant"],
+)
+def test_signed_transform_plan(host, monkeypatch, transform, granted):
+    h = host
+    body = json.dumps({"Transform": transform, "Resources": {}})
+    h.data["template_body"] = body
+    monkeypatch.setitem(DATA, "template_body", body)
+    create = h.stack.create_change_set
+    checked = []
+
+    def authorize(**kwargs):
+        # CloudFormation checks both resources against the role and the STS session.
+        spec = json.loads(kwargs["TemplateBody"])["Transform"]
+        name = spec if isinstance(spec, str) else spec["Name"]
+        resource = f"arn:aws:cloudformation:{REGION}:aws:transform/{name.removeprefix('AWS::')}"
+        role = {ARN, resource} if granted else {ARN}
+        statements = session_statements(h.session)
+        for target in (ARN, resource):
+            checked.append(target)
+            if target not in role or not allows(statements, "cloudformation:CreateChangeSet", target):
+                raise ClientError({"Error": {"Code": "AccessDenied"}}, "CreateChangeSet")
+        return create(**kwargs)
+
+    monkeypatch.setattr(h.stack, "create_change_set", authorize)
+    h.runner_exit = 0 if granted else 1
+    h.run("cf plan " + FOLDER, "succeeded" if granted else "failed")
+    assert len(checked) == 2
+    assert (CHANGE in h.comments[-1]) is granted
+    assert h.stack.called is None
+
+
+def test_plan_session_transform_scope_and_size():
+    job = {"action": "plan", "account": ACCOUNT, "region": "ap-southeast-2", "name": "A" * 128}
+    session = transport.preview_session(job)
+    assert len(session["Policy"]) + sum(len(item["arn"]) for item in session["PolicyArns"]) <= 2048
+    statements = session_statements(session)
+    action = "cloudformation:CreateChangeSet"
+    transform = "arn:aws:cloudformation:ap-southeast-2:aws:transform/LanguageExtensions"
+    assert allows(statements, action, transform)
+    assert not allows(statements, action, transform.replace("ap-southeast-2", REGION))
+    assert not allows(statements, action, transform.replace("arn:aws:", "arn:aws-cn:"))
+    assert not allows(statements, action, transform.replace(":aws:transform", f":{ACCOUNT}:transform"))
+
+
 def test_read_session_intersects_target_roles(host, monkeypatch):
     import yaml
-    from moto.iam.aws_managed_policies import aws_managed_policies_data
 
     h = host
     h.target["stack_id"] = ARN
@@ -1699,24 +1783,6 @@ def test_read_session_intersects_target_roles(host, monkeypatch):
     def role(name):
         (policy,) = resources[name]["Properties"]["Policies"]
         return policy["PolicyDocument"]["Statement"] + shared["PolicyDocument"]["Statement"]
-
-    def allows(statements, action, resource=ARN):
-        for statement in statements:
-            pattern = (
-                statement["Resource"]
-                .replace("${AWS::AccountId}", ACCOUNT)
-                .replace("${AWS::Region}", REGION)
-                .replace("${TargetName}", NAME)
-            )
-            actions = statement["Action"]
-            if isinstance(actions, str):
-                actions = [actions]
-            if fnmatchcase(resource, pattern) and any(
-                fnmatchcase(action.lower(), item.lower()) for item in actions
-            ):
-                assert statement["Effect"] == "Allow" and "Condition" not in statement
-                return True
-        return False
 
     preview, execute = role("Preview"), role("Execute")
     parameter = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/{NAME}-value"
@@ -1741,15 +1807,6 @@ def test_read_session_intersects_target_roles(host, monkeypatch):
     roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
     for lane, arn in roles.items():
         monkeypatch.setenv(lane.upper() + "_ROLE_ARN", arn)
-    sessions = []
-    assume = h.assume
-
-    def capture(**kwargs):
-        sessions.append(kwargs)
-        return assume(**kwargs)
-
-    monkeypatch.setattr(h, "assume", capture)
-    managed = json.loads(aws_managed_policies_data)["ReadOnlyAccess"]["Document"]
     for verb, required in {
         "plan": ["ValidateTemplate", "DescribeStacks", "CreateChangeSet", "DescribeChangeSet"],
         "drift": [
@@ -1762,15 +1819,13 @@ def test_read_session_intersects_target_roles(host, monkeypatch):
         "plan --destroy": ["DescribeStacks", "ListStackResources"],
     }.items():
         h.run(f"cf {verb} {FOLDER}")
-        session = sessions[-1]
-        assert session["RoleArn"] == roles["preview"]
-        statements = json.loads(session.get("Policy", '{"Statement":[]}'))["Statement"]
-        for entry in session.get("PolicyArns", []):
-            assert entry == {"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}
-            statements.extend(managed["Statement"])
-        assert statements, "unrestricted target session"
+        assert h.session["RoleArn"] == roles["preview"]
+        statements = session_statements(h.session)
+        transform = f"arn:aws:cloudformation:{REGION}:aws:transform/Include"
+        assert allows(statements, "cloudformation:CreateChangeSet", transform) is (verb == "plan")
         for action, resource in writes + [
             ("cloudformation:UpdateStack", ARN),
+            ("lambda:InvokeFunction", f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:macro"),
             ("ec2:RunInstances", "*"),
             ("s3:PutObject", "*"),
             ("iam:PassRole", "*"),
@@ -1794,8 +1849,8 @@ def test_read_session_intersects_target_roles(host, monkeypatch):
     h.run("cf plan --destroy " + FOLDER)
     h.run("cf destroy " + FOLDER)
     h.run("cf destroy confirm " + h.token())
-    assert sessions[-1]["RoleArn"] == roles["execute"]
-    assert not {"Policy", "PolicyArns"}.intersection(sessions[-1])
+    assert h.session["RoleArn"] == roles["execute"]
+    assert not {"Policy", "PolicyArns"}.intersection(h.session)
 
 
 def test_late_submit_cannot_cross_abort(host, monkeypatch):

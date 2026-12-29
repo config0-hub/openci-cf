@@ -95,8 +95,11 @@ policy, key rotation or cleanup runs here.
 
 CloudFormation also needs authority to operate on the underlying resources.
 Check existing stack service roles, transforms, required capabilities and
-account-specific constraints. Preview can execute macros. Separate permission
-to create change sets from authority to execute them or delete stacks. Supply
+account-specific constraints. A standalone plan can invoke a custom macro if
+the caller has permission to invoke its Lambda function. The function can have
+side effects during change-set creation, before approval. [Hosted plans](HOSTED.md#operator-installation)
+exclude custom Lambda macros. Separate permission to create change sets from
+authority to execute them or delete stacks. Supply
 credentials through the normal AWS chain locally. There is no target-role
 registration or assumption service in this package.
 

@@ -92,21 +92,32 @@ before deployment. Use a dedicated test account first.
    exclusive to the execution role. Restrict any existing CloudFormation service
    role attached to the stack too. Review template transforms, macros, dynamic
    references, custom resources and resource permissions before allowing planning.
-   Even an unexecuted CREATE plan can reserve a stack name. Creating a change
-   set can invoke macros with their own permissions. The review shows the
-   changes CloudFormation reports and does not traverse nested change sets.
+   Even an unexecuted CREATE plan can reserve a stack name. The review shows
+   the changes CloudFormation reports and does not traverse nested change sets.
 
    The controller limits the STS session even when both role mappings agree.
    Plan and drift use the AWS managed `ReadOnlyAccess` session policy for
    CloudFormation and underlying resource reads. Plan adds `CreateChangeSet`
-   for the target stack name in the registered account and Region. Report
-   allows only `DescribeStacks` there. Destroy preview also allows
+   for the target stack name in the registered account and Region and for
+   AWS-managed transforms in that Region (`arn:aws:cloudformation:REGION:aws:transform/*`).
+   The preview role must itself allow `CreateChangeSet` on the stack and each
+   [required transform](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/control-access-with-iam.html),
+   such as `transform/Serverless-2016-10-31` for SAM or `transform/Include` for
+   `AWS::Include`. The demo role covers the plain example only.
+   Report allows only `DescribeStacks` on the stack. Destroy preview also allows
    `ListStackResources`. These limits intersect with the target role's grants.
    A swapped role may lack required permissions. There is no unrestricted retry.
    Check the current managed policy, target grants and resource policies for
    your template. Keep the role narrow because reads can expose sensitive data.
-   Session policies do not constrain separate service roles or macros.
+   The session does not limit a separate CloudFormation service role.
    The controller manages registry locks with its own credentials.
+
+   Hosted plans do not support custom Lambda macros. CloudFormation checks
+   [the caller's permission to invoke the function](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/template-macros-overview.html).
+   The plan session permits neither account-owned transforms nor
+   `lambda:InvokeFunction`. `CAPABILITY_AUTO_EXPAND` grants no IAM permissions.
+   Where invocation is allowed, a macro can have side effects under its own
+   execution role during change-set creation, before approval.
 5. Give the Config0 executor `execute-api:Invoke` on output `InvokeRunsArn`.
    Register the pathless IAM role ARN in `callers` with its allowed actions.
    The service canonicalizes STS assumed-role callers. Give trusted readers
