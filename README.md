@@ -17,6 +17,68 @@ tracks the ARN, plans, confirmations and results.
 `REVIEW_IN_PROGRESS` stack. Planning never executes the change set. openci-cf
 does no automatic stack, change-set or artifact cleanup.
 
+## Read-only operator console
+
+Install once in the checkout. The wheel includes the UI, fonts, icons and licenses.
+No frontend build or other OpenCI kit is needed.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+```
+
+For hosted history, supply the deployed controller's **RegistryTable** output,
+registered trigger ID and table region. Use the normal AWS SDK credential chain
+on the operator machine. The reader needs DynamoDB GetItem on the table and
+Query on its repo_created index. See [hosted permissions](docs/HOSTED.md).
+Replace the example values with your own.
+
+```bash
+export AWS_PROFILE=my-read-only-profile
+export AWS_REGION=ap-northeast-1
+export OPENCI_REGISTRY_TABLE=my-registry-table
+export OPENCI_TRIGGER_ID=my-trigger
+openci-cf console
+```
+
+From the checkout, `just console` starts the same installed command. Open
+<http://127.0.0.1:8765/> on the same computer. Use `--port 0` to print a free
+port. Stop with Ctrl+C. Only run on a trusted machine. Other local processes
+can read the console. Keep it on loopback and do not forward the port.
+The browser receives a selection of review fields. AWS credentials, confirmation
+tokens, raw logs, parameter values and stack outputs stay out of the page.
+
+For local CLI history, run `openci-cf console --local` or `just console --local`.
+No AWS session is needed. The reader opens the existing private journal at
+`~/.local/state/openci-cf/runs.sqlite` or `OPENCI_CF_DB`. To select another file
+run `openci-cf --db /absolute/path/to/runs.sqlite console --local`. Missing
+journals are never created. The CLI updates one plan record through execution.
+Local report and drift results go to stdout and have no journal history.
+
+### Verify a review without changing infrastructure
+
+1. Search **Runs** for a known run ID. Expand **Info**, open the target and
+   compare the commit, account, operation, change set ARN and recorded resources
+   with the original review. A multi-folder run has one entry per folder with
+   the same run ID. **List** and **Map** share the same page and filters.
+2. In hosted **Drift**, check the latest result per repository and folder.
+   Select an earlier tile, then follow the latest check link. **Target history**
+   includes older checks beyond the four tiles. A successful run alone cannot
+   prove clean drift. Missing or failed checks stay unknown. Stack drift does
+   not provide property diffs.
+3. Choose **Refresh** to reload current status. Each refresh queries all index
+   pages newest first and consistently rereads the run and folder rows. Large
+   histories take more reads. A new run can take time to appear in the index.
+   A PR number opens GitHub. Requests, reviews and confirmations stay there.
+4. Use / to search, arrow keys to move between runs, Enter to open, Escape to
+   return and ? for shortcuts. On narrow screens use **Filters** for sorting.
+
+The [offline design preview](docs/console-preview/README.md) uses simulated
+examples. The installed console reads only the selected registry or journal.
+For offline verification with requirements-ci.txt installed, run
+`python -m pytest -q tests/test_console.py` and `scripts/check.sh`.
+
 ## Install and try the example
 
 Requires Python 3.10+ and AWS credentials for the intended account. The source

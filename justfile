@@ -16,3 +16,7 @@ uninstall:
 # Confirm the selected stack is absent.
 verify-clean:
     @python3 scripts/controller.py verify-clean
+
+# Read the hosted registry, or use just console --local for the existing CLI journal.
+console *args:
+    @openci-cf console {{args}}

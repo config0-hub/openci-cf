@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import threading
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -79,6 +80,40 @@ class Query(BaseHTTPRequestHandler):
         self.wfile.write(response.encode())
 
 
+def check_console(env, *args):
+    with subprocess.Popen(
+        ["openci-cf", "console", "--port", "0", *args], env=env, stdout=subprocess.PIPE, text=True
+    ) as process:
+        try:
+            address = process.stdout.readline().strip().split("http://")[-1].rstrip("/")
+            assert address.startswith("127.0.0.1:")
+            client = HTTPConnection(address, timeout=10)
+
+            def get(path, status=200, **headers):
+                client.request("GET", path, headers=headers)
+                response = client.getresponse()
+                assert response.status == status
+                assert not response.getheader("Access-Control-Allow-Origin")
+                return response.read()
+
+            assert b"CloudFormation" in get("/")
+            for asset in ("app.js", "map.js", "components.js", "detail.js", "data.js", "inter.woff2"):
+                assert get("/" + asset)
+            get("/api/history", 403, Origin="https://example.org")
+            get("/api/history", 403, Host="example.org")
+            get("/api/history?trigger_id=other", 404)
+            get("/../cli.py", 404)
+            if args:
+                data = get("/api/history")
+                assert b"outputs" not in data and b"confirm" not in data
+                (row,) = json.loads(data)["runs"]
+                assert row["change_set_id"] == CHANGE and row["status"] == "succeeded"
+            else:
+                assert b"credentials" in get("/api/history", 503)
+        finally:
+            process.terminate()
+
+
 def smoke():
     with HTTPServer(("127.0.0.1", 0), Query) as server:
         server.token = None
@@ -119,6 +154,12 @@ def smoke():
         assert result["result"]["outputs"] == {"ParameterName": "param"}
         assert server.actions.count("ExecuteChangeSet") == 1
         assert run("show", plan["run_id"])["state"] == "succeeded"
+        check_console(env, "--local")
+        # Missing credentials must fail locally, with no calls to the endpoint.
+        env.pop("AWS_ACCESS_KEY_ID")
+        env.pop("AWS_SECRET_ACCESS_KEY")
+        env.update(AWS_REGION="us-east-1", OPENCI_REGISTRY_TABLE="runs", OPENCI_TRIGGER_ID="demo")
+        check_console(env)
         server.shutdown()
 
 

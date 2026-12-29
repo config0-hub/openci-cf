@@ -199,7 +199,14 @@ def main(argv=None):
     ).add_argument("run_id")
     for action in ("show", "collect"):
         commands.add_parser(action).add_argument("run_id")
+    console = commands.add_parser("console", help="serve read-only CloudFormation history on loopback")
+    console.add_argument("--local", action="store_true", help="read the existing SQLite journal")
+    console.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
+    if args.action == "console":
+        from .console import serve
+
+        return serve(args, parser)
     try:
         store = Registry(args.db)
         try:

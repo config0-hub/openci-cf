@@ -22,3 +22,6 @@ pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 105
+
+[tool.setuptools.package-data]
+openci_cf = ["console_assets/*"]
