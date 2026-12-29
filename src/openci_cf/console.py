@@ -14,6 +14,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .hosted.registry import folder_key
+from .hosted.workflow import RECONCILE, dispatch_possible
 
 STATIC = Path(__file__).with_name("console_assets")
 TYPES = {
@@ -61,7 +62,7 @@ def local_history(path):
     info = path.lstat()
     if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise PermissionError("Journal must be private to its owner")
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro")) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         for run_id, state, raw in db.execute("SELECT id,state,data FROM runs ORDER BY rowid DESC"):
             run = json.loads(raw)
             result = fields(run.get("result", {}), "status")
@@ -108,13 +109,22 @@ def hosted_history(table_name, trigger):
         notification = run.get("notification_target", {})
         if notification.get("type") == "github_pr":
             base.update(fields(notification, "pr_number"))
-        mutation = run["action"] in ("apply", "destroy")
-        if mutation:
-            # An intent can succeed without ever dispatching a stack operation.
+        folders = run.get("selection", run.get("folders", []))
+        if run["action"] in ("apply", "destroy"):
             base["request_only"] = "confirm" not in run
-        folders = run.get("jobs", run.get("selection", run.get("folders", [])))
+            # Requests have no jobs. Prepare saves the whole pipeline in execution
+            # order (already reversed for destroy) before checking the selected step.
+            checkpoint = run.get("checkpoint", {})
+            if checkpoint:
+                base.update(fields(checkpoint, "pipeline"))
+                folders = [
+                    name for step, name in enumerate(folders, 1) if step == checkpoint["step_index"]
+                ]
+            elif len(folders) > 1:
+                folders = []
+        folders = run.get("jobs") or folders
         if not folders:
-            yield dict(base, folder=", ".join(run.get("folders", [])))
+            yield dict(base, folder="")
         for name in folders:
             target = dict(base, folder=name)
             if len(folders) > 1:
@@ -125,14 +135,12 @@ def hosted_history(table_name, trigger):
                 target.update(evidence(row))
                 target.update(fields(row, "execution_id submitted_at stack_status detection_id arn"))
                 target["folder_status"] = fields(row, "status").get("status")
+                if row.get("status") == "infrastructure_error" and dispatch_possible(row):
+                    target["reconciliation"] = "Dispatch may be unresolved." + RECONCILE
                 if run["action"] == "drift" and row.get("status") == "succeeded":
                     detected = row.get("drift_detected")
                     expected = "DRIFTED" if detected else "IN_SYNC"
-                    if (
-                        isinstance(detected, bool)
-                        and row.get("stack_status", expected) == expected
-                        and (detected or run["status"] == "succeeded")
-                    ):
+                    if isinstance(detected, bool) and row.get("stack_status", expected) == expected:
                         target["drift_detected"] = detected
             yield target
 

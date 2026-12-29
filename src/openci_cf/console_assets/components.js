@@ -4,7 +4,7 @@ const ico=(name,size=16)=>`<svg width="${size}" height="${size}" aria-hidden="tr
 const logo=p=>`<span class="native ${p}">${ico(p,30)}</span><span class="product-name">${products[p]}<small>openci-${p}</small></span>`
 const brand=()=>`<div class="brand"><img src="/fox.svg" alt="" width="48" height="48">OpenCI</div>`
 const rowIcon=r=>`<span class="type-icon ${r.drift?'dr':'pl'}">${ico(r.drift?'radar':'file-diff',19)}</span>`
-const direction={Completed:'done',Failed:'bad','In progress':'busy',Ready:'done',Planned:'done',Abandoned:'neutral',Superseded:'neutral',Unknown:'neutral',Clean:'ok',Drifted:'warn'}
+const direction={Completed:'done',Failed:'bad',Unresolved:'warn','In progress':'busy',Ready:'done',Planned:'done',Abandoned:'neutral',Superseded:'neutral',Unknown:'neutral',Clean:'ok',Drifted:'warn'}
 const warningLabel=r=>r.risk?(r.totals[2]?r.totals[2]+' removal'+(r.totals[2]===1?'':'s'):r.resources?'Destroy plan':'Replacement risk'):''
 // The registry is newest first. List sorting and filters must never redefine recency.
 const latestDrift=r=>checks.get(r.i)?.[0]
@@ -144,7 +144,7 @@ function scopeRows(){
     return terms.every(q=>text.includes(q))
   })
 }
-const quickTitles={attention:'Failed runs, risky plans, detected or unknown drift',risk:'Plans with destructive changes',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
+const quickTitles={attention:'Failed or unresolved runs, risky plans, detected or unknown drift',risk:'Plans with destructive changes',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
 function results(){
   document.querySelectorAll('[data-order]').forEach(el=>el.value=state.sort+(state.asc?'-asc':'-desc'))
   const base=scopeRows(), options=filters[view], drift=isDrift()
@@ -174,6 +174,7 @@ function results(){
   for(const k of ['group','sort','goto','page'])if(focus?.[k])document.querySelector(`[data-${k}="${focus[k]}"]:not(:disabled)`)?.focus({preventScroll:true})
 }
 function result(r){
+  if(r.reconciliation)return '<span class="risk">Do not resubmit</span>'
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
   if(r.failed)return '<span class="bad">Failed</span>'

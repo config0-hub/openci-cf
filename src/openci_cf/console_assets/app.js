@@ -18,7 +18,7 @@ function route(initialLoad=false){
   document.documentElement.dataset.product=product
   state=states[product+view]??=initial()
   // The route keeps the originating list, even when history opens another run type.
-  current=rows.find(r=>r.short===id)
+  current=detailFor(rows,id)
   document.title=`${current?current.verb+' · '+current.target:isDrift()?'Drift':'Runs'} — OpenCI ${products[product]}`
   if(dialog.open)dialog.close()
   disconnectMap()

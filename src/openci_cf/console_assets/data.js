@@ -28,17 +28,23 @@ function records(data){
     const i=JSON.stringify(local?[r.account,r.region,r.name]:[repo,r.folder||id])
     const drift=r.action==='drift'
     const finding=drift?(r.drift_detected===true?'Drifted':r.drift_detected===false?'Clean':'Unknown'):''
-    const state=executionNames[r.folder_status]==='Failed'?r.folder_status:r.status
-    const execution=Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
+    const runFailed=executionNames[r.status]==='Failed'
+    const terminal=runFailed||r.status==='succeeded'
+    const state=drift&&r.folder
+      ? r.folder_status??(terminal?undefined:r.status)
+      : executionNames[r.folder_status]==='Failed'?r.folder_status:r.status
+    const execution=r.reconciliation?'Unresolved':Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
+    const overallFailure=drift&&runFailed&&execution!=='Failed'?'Overall run failed.':''
     const failed=execution==='Failed',running=execution==='In progress'
     const totals=operationNames.map(name=>r.changes?.filter(c=>c.Action===name).length||0)
     const risk=['plan','plan_destroy'].includes(r.action)&&!!(r.resources||totals[2]||
-      r.changes?.some(c=>['True','Conditional'].includes(c.Replacement)))
-    const attention=risk||failed||execution==='Unknown'||(drift&&finding!=='Clean')
+      r.changes?.some(c=>['True','Conditional'].includes(c.Replacement)||
+        (!Object.hasOwn(c,'Replacement')&&c.PolicyAction?.startsWith('ReplaceAnd'))))
+    const attention=risk||failed||execution==='Unresolved'||execution==='Unknown'||(drift&&finding!=='Clean')
     const pr=Number.isSafeInteger(r.pr_number)&&r.pr_number>0?r.pr_number:null
     const verb=(Object.hasOwn(actions,r.action)?actions[r.action]:'Run')+(r.request_only?' request':'')
     const row={...r,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,risk,
-      attention,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
+      attention,overallFailure,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
     if(!targets.has(i))targets.set(i,[])
     targets.get(i).push(row)
     if(drift&&r.folder){
@@ -47,6 +53,17 @@ function records(data){
     }
     return row
   })
+}
+function detailFor(rows,id){
+  if(!id)return
+  const exact=rows.find(r=>r.short===id)
+  if(exact)return exact
+  // An accepted pipeline has a run link before Prepare creates folder links.
+  const folders=rows.filter(r=>r.id===id&&r.folder_key)
+  if(!folders.length)return
+  const {repo,pipeline,verb,pr,sha,time,status,drift}=folders[0]
+  return {id,repo,pipeline,verb,pr,sha,time,status,drift,folders,target:pipeline||'All folders',
+    execution:executionNames[status]||'Unknown'}
 }
 function sourceLink(r){
   if(r.pr&&/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/[a-zA-Z0-9_.-]+$/.test(r.repo)&&!['.','..'].includes(r.repo.split('/')[1])){

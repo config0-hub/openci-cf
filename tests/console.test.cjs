@@ -1,0 +1,56 @@
+// Run with node --test tests/console.test.cjs. Use the shipped browser scripts.
+const test=require('node:test')
+const assert=require('node:assert/strict')
+const fs=require('node:fs')
+const vm=require('node:vm')
+const context=vm.createContext({})
+for(const file of ['data','components','detail']){
+  vm.runInContext(fs.readFileSync(__dirname+'/../src/openci_cf/console_assets/'+file+'.js','utf8'),context)
+}
+const run={run_id:'abc',repo_name:'org/repo',pipeline:'demo',action:'plan',status:'succeeded',created_at:1}
+const rows=(...items)=>context.records({source:'DynamoDB',at:2,runs:items.map(item=>({...run,...item}))})
+
+test('policy implies replacement only when Replacement is absent',()=>{
+  const change={Action:'Modify',PolicyAction:'ReplaceAndDelete'}
+  const [risk,explicit]=rows({changes:[change]},{changes:[{...change,Replacement:'False'}]})
+  assert.ok(risk.risk&&risk.attention)
+  assert.match(context.result(risk),/Replacement risk/)
+  assert.equal(explicit.risk,false)
+})
+
+test('unresolved dispatch stays distinct from a rejected job',()=>{
+  const error={action:'apply',status:'infrastructure_error',folder_status:'infrastructure_error'}
+  const [pending,rejected]=rows({...error,reconciliation:'Do not resubmit.'},error)
+  assert.ok(pending.attention&&!pending.failed)
+  assert.equal(pending.execution,'Unresolved')
+  assert.match(context.evidence(pending),/Do not resubmit/)
+  assert.match(context.nextStep(pending),/Do not resubmit/)
+  assert.equal(rejected.execution,'Failed')
+})
+
+test('a failed drift run preserves completed, failed and missing folder outcomes',()=>{
+  const drift={action:'drift',status:'failed'}
+  const [clean,failed,missing]=rows(
+    {...drift,folder:'a',folder_status:'succeeded',drift_detected:false},
+    {...drift,folder:'b',folder_status:'failed'},
+    {...drift,folder:'c'})
+  assert.equal(clean.execution,'Completed')
+  assert.equal(clean.finding,'Clean')
+  assert.equal(clean.failed,false)
+  assert.equal(clean.overallFailure,'Overall run failed.')
+  assert.equal(failed.execution,'Failed')
+  assert.equal(failed.finding,'Unknown')
+  assert.equal(missing.execution,'Unknown')
+  assert.equal(missing.finding,'Unknown')
+})
+
+test('an accepted pipeline link opens all prepared folders without picking one',()=>{
+  const [accepted]=rows({status:'accepted'})
+  const prepared=rows({folder:'a',folder_key:'.1',account:'111'},{folder:'b',folder_key:'.2'})
+  const overview=context.detailFor(prepared,accepted.short)
+  assert.equal(overview.target,'demo')
+  assert.equal(overview.folder,undefined)
+  assert.equal(overview.account,undefined)
+  assert.deepEqual(Array.from(overview.folders,r=>r.short),['abc.1','abc.2'])
+  assert.equal(context.detailFor(prepared,'abc.2'),prepared[1])
+})

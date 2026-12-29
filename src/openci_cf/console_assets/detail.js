@@ -19,10 +19,12 @@ function detail(r){
    <div class="crumb"><a class="link" href="${url()}" id="back">${ico('arrow-left',16)}Back to ${isDrift()?'Drift':'Runs'}</a><span class="runid">Run ID <code title="${esc(r.id)}">${esc(r.id.slice(0,8)+'…'+r.id.slice(-6))}</code>${copy(r.id,'run ID')}</span></div>
    <div class="detailtitle">
     ${rowIcon(r)}<h1>${title}<span class="divide">/</span>${esc(r.target)}</h1>
-    <div class="verdict${past?' past-result':''}">${past?'<span class="selection-age">Historical check</span>':''}${pair(r)}</div>
+    <div class="verdict${past?' past-result':''}">${past?'<span class="selection-age">Historical check</span>':''}${pair(r)}
+      ${r.overallFailure?`<span class="bad">${r.overallFailure}</span>`:''}
+    </div>
     <div class="runwhen">${ico('clock-3')}${runDate(r)}</div>
    </div>
-   ${newerLinks(r)}
+   ${r.folders?'':newerLinks(r)}
    <dl class="facts panel">
     ${fact(local?'Source':'Repository',esc(r.repo))}
     ${r.pr?fact('Pull request',sourceLink(r)):''}
@@ -30,7 +32,7 @@ function detail(r){
     ${r.account?fact('AWS account',esc(r.account)):''}
     ${r.region?fact('Region',esc(r.region)):''}
    </dl>
-   <div class="detailgrid">
+   ${r.folders?folderLinks(r):`<div class="detailgrid">
     <section class="panel review"><div class="panes" role="group" aria-label="Run information">
       <button data-pane="evidence">${r.drift?'Drift evidence':r.changes?'Change set':r.resources?'Inventory':'Evidence'}</button>
       <button data-pane="record">Run details</button>
@@ -38,9 +40,16 @@ function detail(r){
     </div><div id="pane"></div></section>
     <aside><section class="panel timeline"><div class="sectionhead"><h2>Timeline</h2></div>${timeline(r)}</section>
       ${nextStep(r)}</aside>
-   </div>
+   </div>`}
   </article>`
-  showPane('evidence')
+  if(!r.folders)showPane('evidence')
+}
+function folderLinks(r){
+  return `<section class="panel review folders"><div class="sectionhead"><h2>Choose a folder</h2></div>
+    ${r.folders.map(t=>`<a class="newer-link" href="${url(t.short)}">
+      <strong>${esc(t.folder)}</strong><span class="outcomes">${pair(t)}</span>
+      <span class="jump">View folder ${ico('arrow-right',15)}</span>
+    </a>`).join('')}</section>`
 }
 function showPane(key){
   document.querySelectorAll('[data-pane]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.pane===key))
@@ -51,7 +60,7 @@ function timeline(r){
     .filter(([,time])=>time).map(([label,time])=>`<li><span class="sig">${ico('clock-3')}</span><div>${label}<small>${formatDay(time*1000)}</small></div><time>${clock(time*1000)} UTC</time></li>`).join('')}</ol>`
 }
 function nextStep(r){
-  const summary=[r.repo,r.verb+' · '+r.target,runDate(r),r.execution,r.finding,warningLabel(r),r.sha,r.id].filter(Boolean).join('\n')
+  const summary=[r.repo,r.verb+' · '+r.target,runDate(r),r.execution,r.finding,r.overallFailure,r.reconciliation,warningLabel(r),r.sha,r.id].filter(Boolean).join('\n')
   return `<section class="panel next"><h2>${r.pr?'Review on GitHub':'Read only'}</h2>
   ${r.pr?`<p>Check the target, pinned commit and required approvals on ${sourceLink(r)}. Requests and confirmations stay on GitHub.</p>`:''}
   <button class="link" data-copy="${esc(summary)}">${ico('copy',15)}Copy review summary</button></section>`
@@ -80,7 +89,10 @@ function targetHistory(r){
 }
 function evidence(r){
   let label=r.verb+' · '+r.execution,explanation='',kind='neutral'
-  if(r.drift){
+  if(r.reconciliation){
+    kind='warn'
+    explanation=esc(r.reconciliation)
+  }else if(r.drift){
     label={Clean:'No drift detected',Unknown:'Drift unknown',Drifted:'Drift detected'}[r.finding]
     if(historicalCheck(r))label+=' on '+formatDay(r.time)
     else kind=direction[r.finding]

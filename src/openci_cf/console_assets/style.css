@@ -285,6 +285,8 @@ tbody tr:has(.strip a:focus){outline:none}
 .newer-link{gap:16px;align-items:center;padding:13px 18px;font-size:13px;border-radius:12px}
 .newer-link+.newer-link{border-top:1px solid var(--edge)}
 .newer-link strong{min-width:125px}
+.folders{margin-top:16px}
+.folders strong{overflow-wrap:anywhere}
 .newer-pr{color:var(--body);font-weight:565}
 .newer-link time{color:var(--sub);font-size:12.5px}
 .newer-link .outcomes{gap:15px}

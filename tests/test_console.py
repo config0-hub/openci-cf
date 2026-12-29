@@ -1,8 +1,11 @@
 """Offline reads from the actual hosted registry and CLI journal."""
 
 import json
+import sqlite3
+from unittest.mock import patch
 
-from conftest import CHANGE, preview
+import pytest
+from conftest import ACCOUNT, CHANGE, REGION, preview
 from test_hosted import FOLDER
 
 from openci_cf.console import snapshot
@@ -80,7 +83,64 @@ def test_incomplete_and_failed_drift(host):
     assert len({r["folder_key"] for r in rows}) == len(names)
     run["status"] = "infrastructure_error"
     db.put(run)
-    assert all(r.get("drift_detected") is not False for r in snapshot("runs", "demo", None)[1]["runs"])
+    mixed = snapshot("runs", "demo", None)[1]["runs"]
+    assert [r.get("drift_detected") for r in mixed] == [None, None, None, False, True, None]
+    assert mixed[3]["folder_status"] == "succeeded" and mixed[3]["status"] == "infrastructure_error"
+
+
+@pytest.mark.parametrize(
+    "action,first,second", [("apply", FOLDER, "other"), ("destroy", "other", FOLDER)]
+)
+def test_pipeline_request_uses_prepared_checkpoint(host, action, first, second):
+    host.settings["targets"]["other"] = dict(host.target, identity=f"{ACCOUNT}/{REGION}/other")
+    host.pipeline = {"steps": [{"parallel": [{"folder": FOLDER}, {"folder": "other"}]}]}
+    if action == "destroy":
+        for name, stack in [(FOLDER, host.stack), ("other", host.second)]:
+            host.settings["targets"][name]["stack_id"] = stack.arn
+            stack.status = "CREATE_COMPLETE"
+    host.run("cf plan " + ("--destroy " if action == "destroy" else "") + "pipeline demo")
+    failed = host.run(f"cf {action} pipeline demo step 2", "failed")
+    issued = host.run(f"cf {action} pipeline demo")
+    confirmed = host.run(f"cf {action} confirm " + host.token())
+    rows = snapshot("runs", "demo", None)[1]["runs"]
+    for run, folder in [(issued, first), (failed, second), (confirmed, first)]:
+        (row,) = [r for r in rows if r["run_id"] == run["run_id"]]
+        assert row["folder"] == folder and row["request_only"] == (run is not confirmed)
+
+
+def test_unresolved_dispatch_warning(host, monkeypatch):
+    host.run("cf plan " + FOLDER)
+    host.run("cf apply " + FOLDER)
+    execute = host.engine
+
+    def timeout(payload):
+        execute(payload)
+        trigger = payload["trigger_id"]
+        result = {
+            "trigger_id": trigger,
+            "status": "failed",
+            "steps": [],
+            "error": "codebuild_timed_out_without_result",
+        }
+        host.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(result).encode())
+
+    monkeypatch.setattr(host, "engine", timeout)
+    run = host.run("cf apply confirm " + host.token(), "infrastructure_error")
+    assert host.stack.called == "CREATE"
+    assert host.db.get("stack#" + host.target["identity"])["owner"] == run["run_id"]
+    rows = snapshot("runs", "demo", None)[1]["runs"]
+    (row,) = [r for r in rows if r["run_id"] == run["run_id"]]
+    assert "Do not resubmit" in row["reconciliation"]
+    assert row["reconciliation"] in host.comments[-1]
+    assert "reason" not in row
+
+
+def test_rejected_dispatch_is_not_unresolved(host):
+    host.ack = {"status": "error", "errors": ["private"]}
+    host.run("cf plan " + FOLDER, "infrastructure_error")
+    (row,) = snapshot("runs", "demo", None)[1]["runs"]
+    assert host.row["dispatch_possible"] is False
+    assert "reconciliation" not in row
 
 
 def test_local_console(aws):
@@ -92,7 +152,9 @@ def test_local_console(aws):
     plan = aws.run("plan", aws.config)
     approval = aws.run("apply", plan["run_id"])
     before = aws.db.read_bytes(), aws.db.stat().st_mtime_ns
-    code, data = snapshot(None, None, aws.db)
+    with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+        code, data = snapshot(None, None, aws.db)
+    connect.assert_called_once_with(aws.db.as_uri() + "?mode=ro", uri=True)
     assert code == 200
     (row,) = data["runs"]
     assert row["status"] == "ready" and row["changes"][1]["Replacement"] == "True"
