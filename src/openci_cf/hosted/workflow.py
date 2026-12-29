@@ -63,6 +63,19 @@ def prepare(db, git, run):
     require(run["status"] == "accepted", "Already started")
     verify(git, run)
     intent = gates.token_record(db, run) if "confirm" in run else None
+    # A previous dispatch may already have consumed the plan. Only a bound token
+    # can identify its consumer, and Submit still rechecks that consumer after grace.
+    if intent and intent.get("used") is True:
+        consumer = intent.get("consumer")
+        reference = (
+            f" `{consumer}`"
+            if isinstance(consumer, str) and re.fullmatch("[a-f0-9]{64}", consumer)
+            else ""
+        )
+        raise Failure(
+            f"Token already used. Check the original run{reference} with an operator. "
+            "Do not resubmit this token"
+        )
     names, checkpoint = gates.selection(git, run, intent)
     require(all(name in git.settings["targets"] for name in names), "Unregistered folder")
     identities = {name: git.settings["targets"][name]["identity"] for name in names}
@@ -219,6 +232,8 @@ def poll(db, run, folder):
 def recovery(run, row):
     reason = row.get("reason", "")
     folder = row["folder"]
+    if row["status"] == "infrastructure_error" and row.get("dispatch_possible") is False:
+        return " · Job not dispatched."
     if reason == "Pending CREATE inputs changed":
         return (
             " · REVIEW_IN_PROGRESS. Restore the original template, parameters and capabilities "
@@ -240,13 +255,20 @@ def recovery(run, row):
     return ""
 
 
-def summary(run, rows):
+def summary(run, rows, *, compact=False):
     action = run["action"]
     pipeline = run.get("pipeline")
     preview = action in gates.PREVIEW.values()
     verb = "apply" if action == "plan" else "destroy"
     text = f"openci-cf {action} {run['status']} · `{run['run_id']}` at `{run['commit_hash']}`"
+    errors = [row for row in rows if row["status"] == "infrastructure_error"]
+    if compact:
+        text += ". Review too large."
+        if not errors:
+            return text + " Split the request."
     for position, row in enumerate(rows, 1):
+        if compact and row["status"] != "infrastructure_error":
+            continue
         prefix = f"Step {position} · " if pipeline and preview else ""
         label = row.get("reason", row.get("stack_status", row["status"]))
         text += f"\n\n{prefix}**`{row['folder']}`** {label}" + recovery(run, row)
@@ -254,15 +276,22 @@ def summary(run, rows):
             text += f" · `cf {verb} pipeline {pipeline} step {position}`"
         if "stack_id" in row:
             text += f"\n\n`{row['stack_id']}`"
-        if "plan" in row:
+        if "plan" in row and not compact:
             review = json.dumps(row["plan"], indent=2).replace("`", "\\u0060")
             text += f"\n\n```json\n{review}\n```"
     if run["status"] != "succeeded":
         if run.get("reason"):
             text += "\n\n" + run["reason"] + "."
         reasons = {item.get("reason") for item in [run, *rows]}
+        if errors:
+            if any(row.get("dispatch_possible") is not False for row in errors):
+                return text + "\n\nDispatch may be unresolved." + RECONCILE
+            return text + "\n\nCorrect the cause before a new request."
         if run["status"] == "infrastructure_error" or reasons & {"Target busy", "Token already used"}:
             return text + RECONCILE
+        if "Head moved" in reasons and "confirm" in run and not run.get("selection"):
+            # Verification failed before token lookup. Do not infer a target or prior outcome.
+            return text + " Check the original run. Do not resubmit while its outcome is uncertain."
         if "Head moved" in reasons and action not in gates.GRACE:
             return text + f" Retry on the current head with `{gates.read_command(run)}`."
         if action in gates.GRACE and reasons & {
@@ -332,13 +361,7 @@ def finish(db, git, run, failure=None):
             text = summary(run, rows)
             if len(text) >= COMMENT_LIMIT and run["action"] in gates.PREVIEW.values():
                 run.update(status="failed", notification_failed=True)
-                text = f"openci-cf {run['action']} failed · `{run['run_id']}`. Review too large."
-                errors = [f"`{r['folder']}`" for r in rows if r["status"] == "infrastructure_error"]
-                if errors:
-                    text += f" Infrastructure error for {', '.join(errors)}. Dispatch may be unresolved."
-                    text += RECONCILE
-                else:
-                    text += " Split the request."
+                text = summary(run, rows, compact=True)
             git.comment(run["notification_target"]["pr_number"], text)
         except COMMENT_ERRORS:
             run["notification_failed"] = True

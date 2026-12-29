@@ -148,6 +148,9 @@ If the head moved before a read, repeat the requested command on the new head.
 Keep `drift` or `report` for inspections. A plan can write a change set.
 If a confirmation token was already used, check the original run with an
 operator even if the head has changed. Do not resubmit an unresolved operation.
+When the token and current PR match, the reply can identify the run that
+consumed it. If the head moved before verification, use the original
+acknowledgement to find that run.
 
 Read commands accept comma-separated folders. For a pipeline, put a file named
 `.openci_cf/pipelines/demo.yaml` at the pinned commit, for example
@@ -299,7 +302,8 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
 * The initial release uses polling, one attempt per folder and bounded reviews.
   Job JSON must be under 120,000 bytes and review JSON under 90,000 characters.
   A combined PR review at or above 60,000 characters fails closed. If the
-  short reply flags an infrastructure error, reconcile the affected folders
+  short reply reports a job was not dispatched, correct the cause before
+  a new request. If any dispatch is uncertain, reconcile the affected folders
   and locks as above before splitting or retrying the request. A missing PR
   result notification does not undo an executed change.
   Check `notification_failed` and registry status. There is no S3 callback,

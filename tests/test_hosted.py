@@ -502,15 +502,17 @@ def test_invalid_command_replies_once(host, command):
     assert not host.outer
 
 
-@pytest.mark.parametrize("uncertain", [False, True])
-def test_oversized_review_fails_with_short_reply(host, monkeypatch, uncertain):
+@pytest.mark.parametrize("outcome", ["success", "rejected", "uncertain"])
+def test_oversized_review_fails_with_short_reply(host, monkeypatch, outcome):
     h = host
     describe = h.stack.describe_change_set
-    if uncertain:
+    if outcome != "success":
         h.settings["targets"]["other"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/other")
 
     def large(**kwargs):
-        h.invalid_ack = uncertain  # Lose the acknowledgement for the next folder.
+        h.invalid_ack = outcome == "uncertain"
+        if outcome == "rejected":
+            h.ack = {"status": "error", "errors": ["private"]}
         page = describe(**kwargs)
         page["Changes"] = [
             {
@@ -526,15 +528,21 @@ def test_oversized_review_fails_with_short_reply(host, monkeypatch, uncertain):
         return page
 
     monkeypatch.setattr(h.stack, "describe_change_set", large)
-    run = h.run("cf plan " + FOLDER + (",other" if uncertain else ""), "failed")
+    run = h.run("cf plan " + FOLDER + (",other" if outcome != "success" else ""), "failed")
     assert run["notification_failed"] and "Review too large" in h.comments[-1]
     assert "cf apply" not in h.comments[-1]
-    if uncertain:
+    if outcome == "uncertain":
         row = h.db.get(run["pk"], folder_key("other"))
         assert row["status"] == "infrastructure_error" and row["dispatch_possible"]
         assert h.db.get("stack#" + row["identity"])["owner"] == run["run_id"]
         assert "Split" not in h.comments[-1]
         assert all(s in h.comments[-1] for s in ("other", "operator", "lock", "Do not resubmit"))
+    elif outcome == "rejected":
+        row = h.db.get(run["pk"], folder_key("other"))
+        assert row["status"] == "infrastructure_error" and row["dispatch_possible"] is False
+        assert "owner" not in h.db.get("stack#" + row["identity"])
+        assert "other" in h.comments[-1] and "Submission rejected" in h.comments[-1]
+        assert not any(s in h.comments[-1] for s in ("private", "Do not resubmit", "unresolved", "lock"))
     else:
         assert "Split" in h.comments[-1]
     h.run("cf apply " + FOLDER, "failed")
@@ -610,7 +618,7 @@ def test_moved_head_preserves_read_command(host, command):
 
 
 @pytest.mark.parametrize("action", ["apply", "destroy"])
-def test_moved_head_reused_token_preserves_reconciliation(host, action):
+def test_moved_head_reused_token_preserves_reconciliation(host, action, monkeypatch):
     h = host
     h.target["stack_id"] = ARN
     h.stack.status = "CREATE_COMPLETE"
@@ -622,15 +630,47 @@ def test_moved_head_reused_token_preserves_reconciliation(host, action):
     h.now += h.step("prepare")["wait"]
     assert h.step("submit", folder=FOLDER)["pending"]
     h.step("abort")
+    h.run(confirm, "failed")
+    assert owner in h.comments[-1] and "Do not resubmit" in h.comments[-1]
+    h.run_id = h.accept(h.hook(confirm))["run_id"]
     h.head = "b" * 40
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow.gates, "token_record", lambda *_: pytest.fail("unverified token lookup"))
+        assert not h.step("prepare")["folders"]
+    reply = h.comments[-1]
+    assert "Head moved" in reply and "Do not resubmit" in reply and "original run" in reply
+    assert not any(s in reply for s in (owner, FOLDER, "cf plan", "already used", "FOLDER"))
     other = "destroy" if action == "apply" else "apply"
     h.run(f"cf {other} confirm {token}", "failed")
     assert "Wrong token" in h.comments[-1] and owner not in h.comments[-1]
     h.run(confirm, "failed")
     reply = h.comments[-1]
     assert "already used" in reply and "Do not resubmit" in reply and "cf plan" not in reply
+    assert owner not in reply
     assert h.db.get("stack#" + h.target["identity"])["owner"] == owner
     assert h.db.get("intent#" + token)["consumer"] == owner and len(h.requests) == 2
+
+
+def test_spent_confirmation_cannot_displace_new_intent(host):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    old = "cf apply confirm " + h.token()
+    original = h.run(old)
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    fresh = h.token()
+    target = "stack#" + h.target["identity"]
+    before = h.db.get(target)
+    h.approved = False
+    h.run(old, "failed")
+    assert "Current approval required" in h.comments[-1] and original["run_id"] not in h.comments[-1]
+    h.approved = True
+    h.run(old, "failed")
+    assert original["run_id"] in h.comments[-1] and "cf plan" not in h.comments[-1]
+    assert h.db.get(target) == before and not h.db.get("intent#" + fresh)["used"]
+    h.run("cf apply confirm " + fresh)
+    assert h.stack.called == "UPDATE"
 
 
 def test_lost_progress_reply_does_not_redrive(host, monkeypatch):
@@ -1023,14 +1063,22 @@ def test_restart_completed_pipeline(host):
     for plan, verb in [("plan", "apply"), ("plan --destroy", "destroy"), ("plan", "apply")]:
         h.run(f"cf {plan} pipeline demo")
         h.run(f"cf {verb} pipeline demo")
-        h.run(f"cf {verb} confirm " + h.token())
+        confirm = f"cf {verb} confirm " + h.token()
+        original = h.run(confirm)
+        requests = len(h.requests)
+        h.run(confirm, "failed")
+        reply = h.comments[-1]
+        assert "Token already used" in reply and original["run_id"] in reply
+        assert "cf plan" not in reply and "Missing plan" not in reply
+        assert len(h.requests) == requests and h.db.get(original["pk"]) == original
         if verb == "destroy":
             h.stack = FakeStack()
             h.stack.arn = ARN + "-new"
 
 
 @pytest.mark.parametrize("error", ["sts", "refusal", "denied"])
-def test_known_undispatched_releases(host, error, monkeypatch):
+@pytest.mark.parametrize("pr", [False, True])
+def test_known_undispatched_releases(host, error, pr, monkeypatch):
     h = host
     with monkeypatch.context() as patch:
         if error == "sts":
@@ -1049,7 +1097,10 @@ def test_known_undispatched_releases(host, error, monkeypatch):
                 )
 
             patch.setattr(h, "invoke", denied)
-        h.run(h.api(), "infrastructure_error")
+        h.run("cf plan " + FOLDER if pr else h.api(), "infrastructure_error")
+        if pr:
+            assert "Do not resubmit" not in h.comments[-1] and "lock" not in h.comments[-1]
+            assert "not dispatched" in h.comments[-1] and "bucket not allowed" not in h.comments[-1]
     assert "owner" not in h.db.get("stack#" + h.target["identity"])
     h.run("cf plan " + FOLDER)
 
@@ -1062,10 +1113,33 @@ def test_known_undispatched_releases(host, error, monkeypatch):
         {"status": "error", "errors": ["bad"], "extra": 1},
     ],
 )
-def test_uncertain_ack_locks(host, ack):
+@pytest.mark.parametrize("pr", [False, True])
+def test_uncertain_ack_locks(host, ack, pr):
     host.ack = ack
-    host.run(host.api(), "infrastructure_error")
+    host.run("cf plan " + FOLDER if pr else host.api(), "infrastructure_error")
+    if pr:
+        assert "Do not resubmit" in host.comments[-1] and "lock" in host.comments[-1]
     assert host.db.get("stack#" + host.target["identity"])["owner"] == host.run_id
+
+
+def test_mixed_dispatch_preserves_uncertain_warning(host, monkeypatch):
+    h = host
+    h.settings["targets"]["other"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/other")
+    invoke = h.invoke
+
+    def respond(**kwargs):
+        h.ack = {"status": "error", "errors": ["private"]} if h.requests else None
+        return invoke(**kwargs)
+
+    h.invalid_ack = True
+    monkeypatch.setattr(h, "invoke", respond)
+    run = h.run("cf plan " + FOLDER + ",other", "infrastructure_error")
+    rows = [h.db.get(run["pk"], folder_key(folder)) for folder in run["jobs"]]
+    for reply in (h.comments[-1], workflow.summary(run, rows, compact=True)):
+        assert "Submission rejected" in reply and "Submission unconfirmed" in reply
+        assert "Do not resubmit" in reply and "new request" not in reply
+    assert h.db.get("stack#" + h.target["identity"])["owner"] == run["run_id"]
+    assert "owner" not in h.db.get("stack#" + rows[1]["identity"])
 
 
 def terminal_event(run_id, status="ABORTED"):
@@ -1270,6 +1344,9 @@ def test_codebuild_rejections(host, monkeypatch, code, attempts, locked):
     h.step("finish")
     assert ("owner" in h.db.get("stack#" + h.target["identity"])) is locked
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    assert ("Do not resubmit" in h.comments[-1]) is locked
+    assert ("not dispatched" in h.comments[-1]) is not locked
+    assert "private" not in h.comments[-1]
 
 
 def test_template_routes_workflow_failures_and_roles():
