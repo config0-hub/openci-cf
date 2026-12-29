@@ -1,6 +1,6 @@
 # AWS execution engine and Config0
 
-[Hosted OpenCI-CF](HOSTED.md) provides the GitOps service and deployment.
+[Hosted openci-cf](HOSTED.md) provides the GitOps service and deployment.
 This page covers two other entry paths. Choose one authority for a particular stack. Using
 separate local and Config0 journals for the same target can leave stale outputs,
 a row pointing at a deleted ARN or concurrent mutations.
@@ -10,7 +10,7 @@ a row pointing at a deleted ARN or concurrent mutations.
 The package works locally without Config0 or a deployed engine. For delegated
 execution, supply an existing aws-execution-engine installation supporting the
 KMS SimplePayload and a CodeBuild image with Python 3 and boto3. Install the
-`sops` CLI on the submitting host. The reference OpenCI-TF Dockerfile pins 3.9.4.
+`sops` CLI on the submitting host. The reference openci-tf Dockerfile pins 3.9.4.
 The checkout, journal, CLI, SOPS executable, AWS configuration, S3 package and
 result locations must all be controlled by the trusted operator.
 
@@ -205,7 +205,7 @@ identity only, even if execution was interrupted before the terminal line.
    Verify live role permissions and a disposable lifecycle separately. Those
    suites and deployments were outside this package build.
 5. For reviewed GitOps execution, use the [hosted contract](HOSTED.md#config0-facing-contract).
-   Keep the native publisher and TF routing intact. Export the reviewed stack inputs,
+   Keep the native publisher and openci-tf routing intact. Export the reviewed stack inputs,
    route commands and registry watches explicitly by product, and reconcile placement
-   in Jiffy before enabling CF replay. Never feed repository-supplied approvals or
+   in Jiffy before enabling CloudFormation replay. Never feed repository-supplied approvals or
    stack IDs to the publisher or treat the CLI journal as a distributed store.

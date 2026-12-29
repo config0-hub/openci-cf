@@ -1,15 +1,17 @@
-# OpenCI-CF
+# openci-cf
 
-OpenCI-CF is a Python package for reviewing and executing AWS CloudFormation changes.
-[Deploy the hosted service](docs/HOSTED.md) for Config0-compatible IAM reads,
-GitHub PR commands, DynamoDB history and execution through an existing AWS engine.
-The following guide covers the separate single-host CLI. Plan with a target AWS session,
+openci-cf reviews and executes AWS CloudFormation changes.
+For GitOps, use the [hosted setup](docs/HOSTED.md). It requires an existing
+aws-execution-engine installation and supports Config0-compatible IAM reads,
+GitHub PR commands and DynamoDB history.
+
+This guide covers the separate single-host CLI. Plan with a target AWS session,
 inspect the saved change set, then confirm execution locally or through an existing
 AWS execution engine. CloudFormation holds stack state. A private SQLite journal
 tracks the ARN, plans, confirmations and results.
 
 **Planning writes to AWS.** A CREATE change set can reserve the name and create a
-`REVIEW_IN_PROGRESS` stack. Planning never executes the change set. OpenCI-CF
+`REVIEW_IN_PROGRESS` stack. Planning never executes the change set. openci-cf
 does no automatic stack, change-set or artifact cleanup.
 
 ## Install and try the example
@@ -132,7 +134,7 @@ A single result is an object, multiple results form an array. A pipeline makes
 plans eligible only after every preview succeeds. Confirm each run ID separately
 in order. A failed prior checkpoint, superseded later plan or edited pipeline
 blocks progress. Replan dependent folders after upstream changes. See
-[feature mapping](docs/MAPPING.md) for differences from OpenCI-TF.
+[feature mapping](docs/MAPPING.md) for differences from openci-tf.
 
 Keep the private journal outside untrusted trees on a local filesystem.
 `--db PATH` before the verb overrides `OPENCI_CF_DB` and the default
@@ -161,7 +163,7 @@ There is no distributed lock across separate journals.
 
 * [Engine and Config0 integration](docs/CONFIG0.md) covers roles, commands, the
   staged program, markers, proposed adoption steps and existing platform limits.
-* [OpenCI-TF mapping](docs/MAPPING.md) identifies implemented behavior and gaps.
+* [openci-tf mapping](docs/MAPPING.md) identifies implemented behavior and gaps.
 
 ```bash
 python -m pip install -r requirements-ci.txt

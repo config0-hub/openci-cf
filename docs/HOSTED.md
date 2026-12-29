@@ -1,4 +1,4 @@
-# Hosted OpenCI-CF
+# Hosted openci-cf
 
 Use this deployment for one trusted GitHub repository, one registered trigger and one
 target account. It needs an existing aws-execution-engine installation. Keep one writer
@@ -14,7 +14,7 @@ checks out a working tree. The hosted path has no dependency on CLI SQLite or Ji
 ## Build and verify offline
 
 Use Linux x86-64, Python 3.12 and the official SOPS 3.9.4 linux.amd64 binary on PATH
-or set `SOPS_BIN`. The packaging script verifies the SHA-256 pinned by OpenCI-TF
+or set `SOPS_BIN`. The packaging script verifies the SHA-256 pinned by openci-tf
 `docker/Dockerfile` at `9e128b2`. Package installation may access a package index.
 Tests use synthetic identities, Moto, fake GitHub and engine transports, and a local
 HTTP server. They require no AWS account or GitHub token.
@@ -87,7 +87,7 @@ before deployment. Use a dedicated test account first.
    The defaults assume `cf-preview`, `cf-execute`, `openci-cf-example` and an
    auto-named SSM parameter. Adapt resource permission boundaries for other
    templates. Verify actual resource names and permissions in a sandbox.
-   OpenCI-TF executor roles deny CloudFormation. Preview needs change-set creation,
+   openci-tf executor roles deny CloudFormation. Preview needs change-set creation,
    stack reads, drift and underlying read permissions. Keep execution and deletion
    exclusive to the execution role. Restrict any existing CloudFormation service
    role attached to the stack too. Review template transforms, macros, dynamic
@@ -187,7 +187,7 @@ predict every retention rule or eliminate an external race.
 Map `ApiUrl` to `api_url` (no trailing route), `WebhookUrl` to `webhook_url`,
 and `RegistryTable` to `run_registry_table_name`. Record trigger, owner, bare
 repo and Region alongside them. This service uses a registration secret in place
-of TF's settings table. It does not supply a TF add-on registration or token store.
+of the openci-tf settings table. It does not supply an openci-tf add-on registration or token store.
 
 * `config0_cli/gitops/api_run.py` signs `POST /runs` for service `execute-api`.
   Send exactly the fields below. Only plan, report and drift are accepted, with
@@ -208,8 +208,8 @@ of TF's settings table. It does not supply a TF add-on registration or token sto
   every answer. Absence means unknown. Run states are accepted, running,
   succeeded, failed and infrastructure_error. The latter three are terminal.
   Folder rows include sanitized plan or status evidence and the engine ID.
-  No TF policy checks are synthesized.
-* For `gitops/pr_machine.py`, change the command prefix to `cf` in the CF
+  No openci-tf policy checks are synthesized.
+* For `gitops/pr_machine.py`, change the command prefix to `cf` in the openci-cf
   adapter. Match numeric `command_comment_id` exactly, with
   `notification_target.type=github_pr` and PR number. A destroy plan uses
   `action=plan_destroy`. Pipeline intents carry `pipeline_step`. Confirmation
@@ -221,10 +221,10 @@ of TF's settings table. It does not supply a TF add-on registration or token sto
   JSON arrays of folder groups in forward order, matching `gitops/records.py`.
 * Persist the accepted ID before parking via `CONFIG0_REGISTRY_WATCH` in the
   existing worker model. Resume from DynamoDB, including failed terminals.
-  Jiffy's `gitops/pipeline_run.py` currently selects TF steps. Its translator
-  and SaaS day-one code path refuse CF replay. Jiffy still needs its own CF
+  Jiffy's `gitops/pipeline_run.py` currently selects openci-tf steps. Its translator
+  and SaaS day-one code path refuse CloudFormation replay. Jiffy still needs its own openci-cf
   add-on mapping, reviewed source export, typed steps and approval, watch and
-  write-back routing. Never relabel a CF action as Terraform. The separate
+  write-back routing. Never relabel a CloudFormation action as Terraform. The separate
   [native publisher](CONFIG0.md) retains placement, identity and output handling.
   Hosted reports verify selected keys and return names and status only. Values
   stay out of engine logs, PRs and this registry.
@@ -235,7 +235,8 @@ Every execution uses fresh STS credentials checked against target account and
 assumed-role session in both controller and runner. Only the trusted runner,
 CloudFormation module and SOPS/KMS-encrypted environment enter the ZIP. The
 fixed command `python3 -s runner.py` preserves the engine's `PYTHONPATH`
-for boto3 under `/opt/engine`. The eight engine fields follow the TF payload. Reads use RequestResponse init-job
+for boto3 under `/opt/engine`. The eight engine fields follow the openci-tf payload.
+Reads use RequestResponse init-job
 with Lambda up to 800 seconds and CodeBuild above that. Mutations start the
 CodeBuild machine directly with string fields, derived numeric timeouts and a
 unique execution name. Acknowledgement never proves completion. The workflow
