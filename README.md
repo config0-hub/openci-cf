@@ -5,6 +5,9 @@ For GitOps, use the [hosted setup](docs/HOSTED.md). It requires an existing
 aws-execution-engine installation and supports Config0-compatible IAM reads,
 GitHub PR commands and DynamoDB history.
 
+See [controller installation and removal](docs/INSTALL.md) for prerequisites,
+`just install`, `just verify`, `just uninstall` and `just verify-clean`.
+
 This guide covers the separate single-host CLI. Plan with a target AWS session,
 inspect the saved change set, then confirm execution locally or through an existing
 AWS execution engine. CloudFormation holds stack state. A private SQLite journal
