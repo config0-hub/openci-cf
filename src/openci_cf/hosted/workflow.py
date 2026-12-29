@@ -48,14 +48,14 @@ def resolve(git, run, name):
 def check_mutation(db, git, run, intent, consume):
     configs = {name: resolve(git, run, name) for name in run["selection"]}
     targets = {name: db.owned(run, cfg["identity"]) for name, cfg in configs.items()}
-    checked = gates.checked_plan(db, git, run, configs, targets)
+    checked, source = gates.checked_plan(db, git, run, configs, targets)
     folder = checked["folders"][0]
     verify(git, run)
     if intent:
         gates.authorize(db, run, intent, checked, targets[folder], consume)
     else:
-        gates.issue(db, git, run, checked, targets[folder])
-    return folder, configs[folder], targets[folder]
+        gates.issue(db, git, run, checked, targets[folder], source)
+    return folder, configs[folder], targets[folder], source
 
 
 def prepare(db, git, run):
@@ -86,7 +86,7 @@ def prepare(db, git, run):
     for identity in sorted(identities.values()):
         db.lock(run, identity)
     if run["action"] in gates.GRACE:
-        folder, _, _ = check_mutation(db, git, run, intent, True)
+        folder, _, _, _ = check_mutation(db, git, run, intent, True)
         names = [folder] if intent else []
         if intent:
             run.update(source_run_id=intent["source_run_id"])
@@ -139,9 +139,8 @@ def submit(db, git, run, folder):
     action = run["action"]
     if action in gates.GRACE:
         intent = gates.token_record(db, run)
-        expected, cfg, target = check_mutation(db, git, run, intent, False)
+        expected, cfg, target, source = check_mutation(db, git, run, intent, False)
         require(expected == folder, "Wrong checkpoint")
-        source = db.get("run#" + intent["source_run_id"], folder_key(folder))
         operation, arn, approved = source["operation"], source["stack_id"], source["plan"]
         target.pop("intent_id")
         target.pop("last_plan")
@@ -202,7 +201,7 @@ def poll(db, run, folder):
     if evidence is None:
         return {"pending": True}
     action = row["action"]
-    if evidence.get("status") == "failed":
+    if evidence.get("status") in ("failed", "infrastructure_error"):
         if evidence.get("install_unconfirmed"):
             target.update(arn=evidence["stack_id"], deleted=False, install_unconfirmed=True)
             db.put(target)
@@ -282,9 +281,13 @@ def summary(run, rows, *, compact=False):
             text += f" · `cf {verb} pipeline {pipeline} step {position}`"
         if "stack_id" in row:
             text += f"\n\n`{row['stack_id']}`"
+        elif action in gates.GRACE and row.get("arn"):
+            text += f"\n\nRecorded stack `{row['arn']}`"
         if "plan" in row and not compact:
             review = json.dumps(row["plan"], indent=2).replace("`", "\\u0060")
             text += f"\n\n```json\n{review}\n```"
+    if action == "drift" and (run.get("drift_detected") or run["status"] != "succeeded"):
+        text += "\n\nInvestigate drift or incomplete checks. Review a fresh preview before any change."
     if run["status"] != "succeeded":
         if run.get("reason"):
             text += "\n\n" + run["reason"] + "."
@@ -366,6 +369,7 @@ def finish(db, git, run, failure=None, *, interrupted=False):
             run["drift_detected"] = False
     if "confirm" in run and run["status"] == "succeeded" and run["checkpoint"]:
         run.update(run["checkpoint"])
+    review = run["ingress_source"] == "github" and run["action"] in gates.PREVIEW.values()
     if (
         git
         and git.repo == run["repo_name"]
@@ -380,10 +384,14 @@ def finish(db, git, run, failure=None, *, interrupted=False):
                 run.update(status="failed", notification_failed=True)
                 text = summary(run, rows, compact=True)
             git.comment(run["notification_target"]["pr_number"], text)
+            if review and run["status"] == "succeeded":
+                run["review_published"] = True
         except COMMENT_ERRORS:
             run["notification_failed"] = True
-            if run["action"] in ("plan", "plan_destroy"):
+            if review:
                 run["status"] = "failed"
+    elif review and run["status"] == "succeeded":
+        run.update(status="failed", notification_failed=True)
     db.put(run)
     return release(db, run)
 

@@ -92,7 +92,21 @@ before deployment. Use a dedicated test account first.
    exclusive to the execution role. Restrict any existing CloudFormation service
    role attached to the stack too. Review template transforms, macros, dynamic
    references, custom resources and resource permissions before allowing planning.
-   Even an unexecuted CREATE plan can reserve a stack name.
+   Even an unexecuted CREATE plan can reserve a stack name. Creating a change
+   set can invoke macros with their own permissions. The review shows the
+   changes CloudFormation reports and does not traverse nested change sets.
+
+   The controller limits the STS session even when both role mappings agree.
+   Plan and drift use the AWS managed `ReadOnlyAccess` session policy for
+   CloudFormation and underlying resource reads. Plan adds `CreateChangeSet`
+   for the target stack name in the registered account and Region. Report
+   allows only `DescribeStacks` there. Destroy preview also allows
+   `ListStackResources`. These limits intersect with the target role's grants.
+   A swapped role may lack required permissions. There is no unrestricted retry.
+   Check the current managed policy, target grants and resource policies for
+   your template. Keep the role narrow because reads can expose sensitive data.
+   Session policies do not constrain separate service roles or macros.
+   The controller manages registry locks with its own credentials.
 5. Give the Config0 executor `execute-api:Invoke` on output `InvokeRunsArn`.
    Register the pathless IAM role ARN in `callers` with its allowed actions.
    The service canonicalizes STS assumed-role callers. Give trusted readers
@@ -117,7 +131,9 @@ before deployment. Use a dedicated test account first.
    be 61–3300 seconds. Register the exact `account/region/name` as `identity`.
    For an existing stack seed `stack_id` in the trusted target binding before
    the first run. A repository `cloudformation_stack_id` can only echo an
-   established ARN. No name adoption. For changes require all three gates,
+   established ARN. Changing the registration seed invalidates the old plan
+   but cannot replace a recorded ARN. Verify the exact ARN in each new
+   preview and intent. No name adoption. For changes require all three gates,
    `enable_apply: true`, the appropriate target boolean `apply` or `destroy`,
    and the matching folder `apply.allow` or `destroy.allow`. Replan after changes.
 
@@ -184,6 +200,11 @@ checkpoints must replan and restart at step 1.
 Use separate plans when resources must exist before downstream previews can run.
 `cf drift pipeline demo` and `cf report pipeline demo` use the same folder list.
 
+The controller records successful publication only after GitHub accepts the
+full PR preview. A skipped, failed or oversized review cannot authorize a
+change, even after restoring the registration. Request a fresh plan after an
+upgrade because older runs lack publication evidence.
+
 The latest successfully published PR plan must match the current target,
 commit and inputs, be under one hour old, and remain the selected plan for
 every folder. A newer successful API preview also displaces a PR plan and
@@ -199,6 +220,16 @@ Closing the PR or revoking the gate during grace blocks dispatch at recheck.
 Later changes can still race a dispatched job. Execution verifies the change
 set again in AWS. Deletion rechecks the exact ARN and inventory. It cannot
 predict every retention rule or eliminate an external race.
+
+Check the source run, commit, account, Region and recorded stack ARN for the
+selected step before confirming. Apply intents count removals, replacements
+and conditional replacements reported in the change set. Review the full
+changes and deletion policies. An authorized update can remove resources
+even with destroy disabled. Destroy intents show inventory size, which cannot
+predict how many resources AWS will delete or retain. After drift or a failed
+check, investigate and review a fresh preview. Drift does not invalidate a plan
+or perform repairs. An authorized operator can be automation. PR approval
+covers the head and can predate the preview.
 
 ## Config0-facing contract
 
@@ -273,6 +304,13 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   first-attempt client rejections also release it. A singular `error`,
   malformed acknowledgment, timeout or ambiguous duplicate execution keeps
   the lock until reconciliation.
+* An engine failure can arrive after CloudFormation accepted a mutation.
+  A CodeBuild fallback without worker evidence, a killed command or a worker
+  deadline can leave apply or destroy in `infrastructure_error` with the owner
+  lock held. A verified partial CREATE marker preserves the ARN for recovery.
+  It grants no checkpoint credit. The controller accepts done objects up to
+  1,000,000 bytes and reports recognized failure labels without the private
+  build context. Reconcile before retrying even if the engine is terminal.
 * A controller abort records the interruption before attempting a PR notice.
   A scoped EventBridge rule invokes the registry-only finalizer for ABORTED, FAILED and
   TIMED_OUT Step Functions executions, including a stop during grace. It

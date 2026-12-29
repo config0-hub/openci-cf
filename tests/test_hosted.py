@@ -15,6 +15,7 @@ import venv
 import zipfile
 from datetime import datetime, timezone
 from decimal import Decimal
+from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -918,6 +919,7 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         assert f"cf {action} pipeline demo step 1" in h.comments[-1]
         assert f"`{'other' if action == 'destroy' else FOLDER}`" in h.comments[-1]
         h.run(f"cf {action} pipeline demo step 1")
+        assert first.arn in h.comments[-1] and second.arn not in h.comments[-1]
         h.run(f"cf {action} confirm " + h.token())
         assert first.called == terminal and second.called != terminal
         assert h.comments[-1].index(command) < h.comments[-1].index(f"cf {action} pipeline demo step 2")
@@ -926,9 +928,137 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         h.now += 2
         h.run(command)
         h.run(f"cf {action} pipeline demo step 2")
+        assert second.arn in h.comments[-1] and first.arn not in h.comments[-1]
         h.run(f"cf {action} confirm " + h.token())
         assert second.called == terminal
         assert "2/2" in h.comments[-1] and "step 3" not in h.comments[-1]
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+@pytest.mark.parametrize("scope", [FOLDER, "pipeline demo"])
+@pytest.mark.parametrize("fault", ["repo", "trigger_id", "post"])
+def test_unpublished_preview_cannot_issue_intent(host, monkeypatch, action, scope, fault):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    plan = ("cf plan " if action == "apply" else "cf plan --destroy ") + scope
+    h.run_id = plan_id = h.accept(h.hook(plan))["run_id"]
+    h.step("prepare")
+    h.step("submit", folder=FOLDER)
+    h.engine(h.requests[-1])
+    h.step("poll", folder=FOLDER)
+    with monkeypatch.context() as patch:
+        if fault == "post":
+
+            def offline(*args):
+                raise OSError
+
+            patch.setattr(h, "github", offline)
+        else:
+            patch.setitem(h.settings, fault, "other/repo" if fault == "repo" else "other")
+        h.step("finish")
+    h.step("finish")
+    assert len(h.comments) == 1 and "accepted" in h.comments[0]
+    rejected = h.run(f"cf {action} {scope}", "failed")
+    assert "intent_id" not in rejected and len(h.requests) == 1
+    source = h.db.get("run#" + plan_id)
+    assert source["status"] == "failed" and source["notification_failed"]
+    fresh = h.run(plan)
+    assert h.run(f"cf {action} {scope}")["source_run_id"] == fresh["run_id"]
+
+
+@pytest.mark.parametrize("change", ["unpublished", "dismissed", "automation"])
+def test_pipeline_rechecks_publication_and_review_after_grace(host, change):
+    h = host
+    if change == "automation":
+        h.settings["require_approval"] = False
+        h.approved = False
+    source = h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo step 1")
+    token = h.token()
+    h.run_id = h.accept(h.hook("cf apply confirm " + token))["run_id"]
+    wait = h.step("prepare")["wait"]
+    assert wait > 15 and h.db.get("intent#" + token)["used"]
+    if change == "unpublished":
+        source.pop("review_published")
+        h.db.put(source)
+    elif change == "dismissed":
+        h.approved = False
+    h.now += wait
+    permitted = change == "automation"
+    assert h.step("submit", folder=FOLDER)["pending"] is permitted
+    assert (h.settings["roles"]["execute"] in h.assumes) is permitted
+
+
+def test_reseeded_destroy_intent_uses_recorded_arn(host):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    h.run("cf plan --destroy " + FOLDER)
+    h.target["stack_id"] = ARN + "-other"
+    h.run("cf destroy " + FOLDER, "failed")
+    source = h.run("cf plan --destroy " + FOLDER)
+    h.run("cf destroy " + FOLDER)
+    text, block = h.comments[-1].split("```json\n")
+    assert all(value in text for value in (ARN, ACCOUNT, REGION, FOLDER, SHA, source["run_id"]))
+    assert h.target["stack_id"] not in text
+    assert "**DESTROY" in text and "1 resource" in text
+    assert set(json.loads(block.splitlines()[0])) == {
+        "intent_id",
+        "confirm_token",
+        "expires_at",
+        "pipeline",
+        "step",
+    }
+    h.run("cf destroy confirm " + h.token())
+    assert h.stack.called == "DELETE" and h.row["stack_id"] == ARN
+
+
+def test_apply_intent_counts_destructive_changes_without_blocking(host, monkeypatch):
+    h = host
+    h.target.update(stack_id=ARN, destroy=False)
+    h.data["destroy"] = {"allow": False}
+    h.stack.status = "CREATE_COMPLETE"
+    describe = h.stack.describe_change_set
+    changes = [
+        {"Action": "Remove", "LogicalResourceId": "Old", "PolicyAction": "Delete"},
+        {
+            "Action": "Modify",
+            "LogicalResourceId": "New",
+            "Replacement": "True",
+            "PolicyAction": "ReplaceAndDelete",
+        },
+        {"Action": "Modify", "LogicalResourceId": "Maybe", "Replacement": "Conditional"},
+    ]
+    monkeypatch.setattr(
+        h.stack,
+        "describe_change_set",
+        lambda **kw: dict(describe(**kw), Changes=[{"ResourceChange": change} for change in changes]),
+    )
+    source = h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    text = h.comments[-1]
+    assert all(
+        value in text
+        for value in (
+            ARN,
+            source["run_id"],
+            SHA,
+            "1 removal",
+            "1 replacement",
+            "1 conditional replacement",
+        )
+    )
+    h.run("cf apply confirm " + h.token())
+    assert h.stack.called == "UPDATE"
+
+
+def test_changed_drift_recommends_fresh_preview(host):
+    host.target["stack_id"] = ARN
+    host.stack.status = "CREATE_COMPLETE"
+    host.run("cf drift pipeline demo")
+    assert "DRIFTED" in host.comments[-1] and "fresh preview" in host.comments[-1]
+    assert host.stack.called is None
 
 
 def test_partial_create_and_failed_engine(host):
@@ -947,6 +1077,91 @@ def test_partial_create_and_failed_engine(host):
     assert transport.proof(h.row, dict(raw, steps=[], error="error")) == {"status": "failed"}
     with pytest.raises(Failure):
         transport.proof(h.row, dict(raw, steps=[dict(raw["steps"][0], output=preview + "\n" + preview)]))
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+@pytest.mark.parametrize("marker", ["short", "long", "killed", "deadline"])
+def test_mutation_timeout_keeps_owner(host, monkeypatch, action, marker):
+    h = host
+    if action == "destroy":
+        h.target["stack_id"] = ARN
+        h.stack.status = "CREATE_COMPLETE"
+    plan = ("cf plan " if action == "apply" else "cf plan --destroy ") + FOLDER
+    h.run(plan)
+    h.run(f"cf {action} " + FOLDER)
+    token = h.token()
+    execute = h.engine
+
+    def timeout(payload):
+        # The target call happened, but only a fallback or partial result reached Poll.
+        execute(payload)
+        trigger = payload["trigger_id"]
+        raw = {"trigger_id": trigger, "status": "failed", "steps": []}
+        if marker in ("short", "long"):
+            context = {"Cause": "private" * (500 if marker == "long" else 1), "Error": "States.Timeout"}
+            raw["error"] = "codebuild_timed_out_without_result: terminal_context=" + json.dumps(context)
+        else:
+            step = h.result["steps"][0]
+            lines = step["output"].splitlines()
+            if marker == "killed":
+                raw["error"] = (
+                    "execution timed out at 1650 seconds: deadline passed while step-0 was running; killed"
+                )
+                lines.pop()
+            else:
+                prefix, result = lines[-1].split("=", 1)
+                terminal = json.loads(result)
+                terminal.update(success=False, error="CloudFormation deadline reached")
+                lines[-1] = prefix + "=" + json.dumps(terminal)
+            raw["steps"] = [
+                dict(
+                    step,
+                    status="failed",
+                    exit_code=-9 if marker == "killed" else 1,
+                    output="\n".join(lines),
+                )
+            ]
+        h.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(raw).encode())
+
+    monkeypatch.setattr(h, "engine", timeout)
+    run = h.run(f"cf {action} confirm " + token, "infrastructure_error")
+    assert h.stack.called == ("CREATE" if action == "apply" else "DELETE")
+    assert h.db.get("intent#" + token)["used"]
+    h.step("finish")
+    target = h.db.get("stack#" + h.target["identity"])
+    assert target["owner"] == run["run_id"] and target["arn"] == ARN
+    assert "mutation_run_id" not in target
+    if action == "apply" and marker in ("killed", "deadline"):
+        assert target["install_unconfirmed"] and h.row["stack_id"] == ARN
+    if marker in ("short", "long"):
+        assert h.row["reason"] == "codebuild_timed_out_without_result"
+    assert "private" not in str((run, h.row, h.comments))
+    assert "Do not resubmit" in h.comments[-1] and ARN in h.comments[-1]
+    h.run(plan, "failed")
+    assert "Target busy" in h.comments[-1] and len(h.requests) == 2
+
+
+def test_long_failure_class_and_object_limit(host):
+    h = host
+    h.run(h.api())
+    trigger = h.row["execution_id"]
+    for size in (3000, 1000000):
+        raw = {
+            "trigger_id": trigger,
+            "status": "failed",
+            "steps": [],
+            "error": "codebuild_failed_without_result: terminal_context="
+            + json.dumps({"Error": "States.TaskFailed", "Cause": "private" + "x" * size}),
+        }
+        h.s3.put_object(Bucket="results", Key=trigger + "/done", Body=json.dumps(raw).encode())
+        if size == 3000:
+            assert transport.collect(h.row) == {
+                "status": "failed",
+                "reason": "codebuild_failed_without_result",
+            }
+        else:
+            with pytest.raises(Failure, match="oversized"):
+                transport.collect(h.row)
 
 
 def test_unregistered_stack_and_wrong_account(host):
@@ -1307,6 +1522,7 @@ def test_failed_drift_has_safe_reason(host, monkeypatch):
     )
     run = h.run("cf drift " + FOLDER, "failed")
     assert "drift_detected" not in run and "Drift detection incomplete" in h.comments[-1]
+    assert "fresh preview" in h.comments[-1]
     step = h.result["steps"][0]
     step["output"] = step["output"].replace("Drift detection incomplete", "private")
     assert "private" not in str(transport.proof(h.row, h.result))
@@ -1356,6 +1572,120 @@ def test_lane_swap(host):
     roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
     h.run(h.api("report"), "infrastructure_error")
     assert not h.assumes
+
+
+def test_read_session_intersects_target_roles(host, monkeypatch):
+    import yaml
+    from moto.iam.aws_managed_policies import aws_managed_policies_data
+
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    template = yaml.load(Path("infra/demo-roles.yaml").read_text(), yaml.BaseLoader)
+    resources = template["Resources"]
+    shared = resources["SharedReads"]["Properties"]
+    assert shared["Roles"] == ["Preview", "Execute"]
+
+    def role(name):
+        (policy,) = resources[name]["Properties"]["Policies"]
+        return policy["PolicyDocument"]["Statement"] + shared["PolicyDocument"]["Statement"]
+
+    def allows(statements, action, resource=ARN):
+        for statement in statements:
+            pattern = (
+                statement["Resource"]
+                .replace("${AWS::AccountId}", ACCOUNT)
+                .replace("${AWS::Region}", REGION)
+                .replace("${TargetName}", NAME)
+            )
+            actions = statement["Action"]
+            if isinstance(actions, str):
+                actions = [actions]
+            if fnmatchcase(resource, pattern) and any(
+                fnmatchcase(action.lower(), item.lower()) for item in actions
+            ):
+                assert statement["Effect"] == "Allow" and "Condition" not in statement
+                return True
+        return False
+
+    preview, execute = role("Preview"), role("Execute")
+    parameter = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/{NAME}-value"
+    writes = [
+        ("cloudformation:ExecuteChangeSet", ARN),
+        ("cloudformation:DeleteStack", ARN),
+        *[
+            (action, parameter)
+            for action in (
+                "ssm:PutParameter",
+                "ssm:DeleteParameter",
+                "ssm:AddTagsToResource",
+                "ssm:RemoveTagsFromResource",
+            )
+        ],
+    ]
+    for action, resource in writes:
+        assert allows(execute, action, resource) and not allows(preview, action, resource)
+
+    # Both mappings agree, but the configured preview role has execution grants.
+    roles = h.settings["roles"]
+    roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
+    for lane, arn in roles.items():
+        monkeypatch.setenv(lane.upper() + "_ROLE_ARN", arn)
+    sessions = []
+    assume = h.assume
+
+    def capture(**kwargs):
+        sessions.append(kwargs)
+        return assume(**kwargs)
+
+    monkeypatch.setattr(h, "assume", capture)
+    managed = json.loads(aws_managed_policies_data)["ReadOnlyAccess"]["Document"]
+    for verb, required in {
+        "plan": ["ValidateTemplate", "DescribeStacks", "CreateChangeSet", "DescribeChangeSet"],
+        "drift": [
+            "DetectStackDrift",
+            "DetectStackResourceDrift",
+            "DescribeStackDriftDetectionStatus",
+            "GetTemplate",
+        ],
+        "report": ["DescribeStacks"],
+        "plan --destroy": ["DescribeStacks", "ListStackResources"],
+    }.items():
+        h.run(f"cf {verb} {FOLDER}")
+        session = sessions[-1]
+        assert session["RoleArn"] == roles["preview"]
+        statements = json.loads(session.get("Policy", '{"Statement":[]}'))["Statement"]
+        for entry in session.get("PolicyArns", []):
+            assert entry == {"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}
+            statements.extend(managed["Statement"])
+        assert statements, "unrestricted target session"
+        for action, resource in writes + [
+            ("cloudformation:UpdateStack", ARN),
+            ("ec2:RunInstances", "*"),
+            ("s3:PutObject", "*"),
+            ("iam:PassRole", "*"),
+            ("sts:AssumeRole", "*"),
+        ]:
+            assert not allows(statements, action, resource), action
+        for name in required:
+            action = "cloudformation:" + name
+            assert allows(preview, action) and allows(statements, action), action
+        assert allows(statements, "cloudformation:CreateChangeSet") is (verb == "plan")
+        assert not allows(statements, "cloudformation:CreateChangeSet", h.second.arn)
+        if verb in ("drift", "plan"):
+            assert allows(preview, "ssm:GetParameter", parameter)
+            assert allows(statements, "ssm:GetParameter", parameter)
+            assert allows(statements, "ec2:DescribeInstances", "*")
+        assert "owner" not in h.db.get("stack#" + h.target["identity"])
+    assert h.stack.called is None
+    roles["preview"], roles["execute"] = roles["execute"], roles["preview"]
+    for lane, arn in roles.items():
+        monkeypatch.setenv(lane.upper() + "_ROLE_ARN", arn)
+    h.run("cf plan --destroy " + FOLDER)
+    h.run("cf destroy " + FOLDER)
+    h.run("cf destroy confirm " + h.token())
+    assert sessions[-1]["RoleArn"] == roles["execute"]
+    assert not {"Policy", "PolicyArns"}.intersection(sessions[-1])
 
 
 def test_late_submit_cannot_cross_abort(host, monkeypatch):

@@ -15,6 +15,8 @@ from botocore.config import Config
 from . import cloudformation as cf
 from .publisher import read_cloudformation_result
 
+MAX_RESULT_BYTES = 1_000_000
+
 
 class ResourceRefused(cf.Failure):
     """The init job rejected package resources before dispatch."""
@@ -134,6 +136,24 @@ def validate_ack(response, trigger):
     cf.require(ack["status"] == "ok" and ack["trigger_id"] == trigger, "Invalid engine acknowledgement")
 
 
+def failure_class(raw):
+    """Return only stable engine labels. The finalizer context can contain secrets."""
+    error = raw.get("error", "")
+    label = error.partition(":")[0]
+    if label in {
+        "codebuild_timed_out_without_result",
+        "codebuild_stopped_without_result",
+        "codebuild_failed_without_result",
+        "codebuild_succeeded_without_result",
+        "codebuild_terminal_result_missing",
+        "sops_key_expired",
+    }:
+        return label
+    if error.startswith("execution timed out at "):
+        return "Engine execution timed out"
+    return None
+
+
 def validate_result(raw, trigger):
     """Validate the single-command XE contract before closing a standalone run."""
     invalid = "Malformed engine result"
@@ -143,7 +163,9 @@ def validate_result(raw, trigger):
     cf.require(status in ("succeeded", "failed") and isinstance(steps, list), invalid)
     if "error" in raw:
         error = raw["error"]
-        cf.require(status == "failed" and isinstance(error, str) and 0 < len(error) <= 2000, invalid)
+        cf.require(
+            status == "failed" and isinstance(error, str) and 0 < len(error) <= MAX_RESULT_BYTES, invalid
+        )
         if not steps:
             return  # CodeBuild finalizer or failure before the first command.
     cf.require(len(steps) == 1, invalid)
@@ -176,8 +198,15 @@ def collect(store, run):
     raw = json.loads(response["Body"].read())
     validate_result(raw, run["run_id"])
     if raw["status"] == "failed":
+        reason = failure_class(raw)
+        if reason in ("codebuild_timed_out_without_result", "Engine execution timed out"):
+            raise cf.Failure(f"{reason}. Reconcile the engine and stack before releasing this target.")
+        if not raw["steps"] and not reason:
+            raise cf.Failure("Unverified engine failure. Reconcile the engine and stack.")
         store.save(run, "failed")
-        raise cf.Failure("Engine reported failure. Inspect the recorded stack and engine execution.")
+        raise cf.Failure(
+            f"{reason or 'Engine reported failure'}. Inspect the recorded stack and engine execution."
+        )
     try:
         result = read_cloudformation_result(
             {"status": True, "execution_result": raw},

@@ -415,6 +415,23 @@ def test_codebuild_failed_fallback_closes_run(aws, monkeypatch):
     assert aws.run("show", run["run_id"])["state"] == "failed"
 
 
+@pytest.mark.parametrize("length", [1, 3000])
+def test_remote_timeout_keeps_target_busy(aws, monkeypatch, length):
+    run = staged_delete(aws, monkeypatch, None)
+    context = {"Cause": "private" + "x" * length, "Error": "States.Timeout"}
+    raw = {
+        "trigger_id": run["run_id"],
+        "status": "failed",
+        "error": "codebuild_timed_out_without_result: terminal_context=" + json.dumps(context),
+        "steps": [],
+    }
+    aws.s3.add_response("get_object", {"Body": io.BytesIO(json.dumps(raw).encode())})
+    error = aws.run("collect", run["run_id"], ok=False)["error"]
+    assert "codebuild_timed_out_without_result" in error
+    assert aws.run("show", run["run_id"])["state"] == "submitted"
+    assert "Target busy" in aws.run("plan", "--destroy", aws.config, ok=False)["error"]
+
+
 def test_config0_three_steps_require_real_create_arn():
     result = {
         "trigger_id": "order",

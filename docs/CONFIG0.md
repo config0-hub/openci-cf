@@ -45,7 +45,10 @@ The submitter records the result address before invocation, disables automatic
 Lambda retries, and leaves an ambiguous acknowledgement in `submitting`.
 `collect` performs one S3 read, with no new submission. A missing result
 returns a nonzero exit and leaves the run pending. Recheck the same ID when the
-marker arrives. A correlated failed engine result closes the run as failed.
+marker arrives. A correlated worker failure normally closes the run as failed.
+An engine timeout or an unrecognized failure with no steps leaves the run
+pending. Check the recorded ARN, stack events and engine execution. Use
+`abandon` only after reconciling the outcome and verifying that work has stopped.
 Malformed or mismatched success evidence cannot prove completion. Check the
 actual execution before any manual recovery.
 

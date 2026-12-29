@@ -15,10 +15,41 @@ from botocore.exceptions import ClientError
 from botocore.session import get_session
 
 from .. import cloudformation as cf
-from ..engine import ResourceRefused, seal, validate_ack, validate_result, validate_timeout
+from ..engine import (
+    MAX_RESULT_BYTES,
+    ResourceRefused,
+    failure_class,
+    seal,
+    validate_ack,
+    validate_result,
+    validate_timeout,
+)
 from . import runner
 
 MUTATIONS = ("apply", "destroy")
+
+
+def preview_session(job):
+    # STS intersects the role with the union of the session policies. Planning
+    # and drift can require reads of the underlying resources across services.
+    action = job["action"]
+    limits = {}
+    if action in ("plan", "drift"):
+        limits["PolicyArns"] = [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}]
+    if action != "drift":
+        actions = {
+            "plan": ["cloudformation:CreateChangeSet"],
+            "report": ["cloudformation:DescribeStacks"],
+            "plan_destroy": ["cloudformation:DescribeStacks", "cloudformation:ListStackResources"],
+        }[action]
+        stack = f"arn:aws:cloudformation:{job['region']}:{job['account']}:stack/{job['name']}/*"
+        limits["Policy"] = json.dumps(
+            {
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Action": actions, "Resource": stack}],
+            }
+        )
+    return limits
 
 
 def credentials(settings, job, timeout):
@@ -45,6 +76,7 @@ def credentials(settings, job, timeout):
         RoleSessionName=job["execution_id"],
         ExternalId=external,
         DurationSeconds=max(900, timeout + 300),
+        **(preview_session(job) if role == read else {}),
     )["Credentials"]
     target = {
         "aws_access_key_id": session["AccessKeyId"],
@@ -162,7 +194,7 @@ def collect(row):
         raise
     cf.require(
         response["LastModified"].timestamp() >= row["submitted_at"]
-        and response["ContentLength"] <= 1000000,
+        and response["ContentLength"] <= MAX_RESULT_BYTES,
         "Stale or oversized marker",
     )
     return proof(row, json.loads(response["Body"].read()))
@@ -191,10 +223,23 @@ def proof(row, raw):
     validate_result(raw, row["execution_id"])
     if raw["status"] == "failed":
         evidence = {"status": "failed"}
+        reason = failure_class(raw)
+        if reason:
+            evidence["reason"] = reason
+        # A finalizer fallback or killed worker cannot show that an accepted
+        # CloudFormation operation stopped. Still recover a verified CREATE ARN.
+        if row["action"] in MUTATIONS and reason != "sops_key_expired" and (reason or not raw["steps"]):
+            evidence["status"] = "infrastructure_error"
         if raw["steps"]:
             lines = raw["steps"][0]["output"].strip().splitlines()
-            if reason := failure_reason(row, lines):
-                evidence["reason"] = reason
+            terminal_error = failure_reason(row, lines)
+            if terminal_error:
+                evidence["reason"] = terminal_error
+            if row["action"] in MUTATIONS and terminal_error in (
+                None,
+                "CloudFormation deadline reached",
+            ):
+                evidence["status"] = "infrastructure_error"
             if row["operation"] != "CREATE":
                 return evidence
             if lines and lines[0].startswith(cf.PREVIEW):
