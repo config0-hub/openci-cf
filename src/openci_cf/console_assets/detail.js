@@ -92,6 +92,11 @@ function evidence(r){
   if(r.reconciliation){
     kind='warn'
     explanation=esc(r.reconciliation)
+  }else if(r.execution==='Submitted'){
+    explanation=`Awaiting verified result. Check the engine execution and run <code>openci-cf collect ${esc(r.id)}</code>.
+      If the result is missing, collect again with the same ID when it arrives.
+      Do not resubmit or clear locks while the outcome is uncertain. Have an operator reconcile stack events and status
+      for the recorded ARN and verify all work, including rollback, has stopped.`
   }else if(r.drift){
     label={Clean:'No drift detected',Unknown:'Drift unknown',Drifted:'Drift detected'}[r.finding]
     if(historicalCheck(r))label+=' on '+formatDay(r.time)

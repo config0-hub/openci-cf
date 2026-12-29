@@ -1,5 +1,6 @@
 """Offline reads from the actual hosted registry and CLI journal."""
 
+import io
 import json
 import sqlite3
 from unittest.mock import patch
@@ -200,6 +201,27 @@ def test_local_engine_submission(aws, monkeypatch, ack, status):
     (row,) = snapshot(None, None, aws.db)[1]["runs"]
     assert row["status"] == status
     assert ("Do not resubmit" in row.get("reconciliation", "")) == (status == "submitting")
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["pending", "timeout"])
+def test_local_engine_collection_without_verified_result(aws, monkeypatch, timeout):
+    run_id = staged_delete(aws, monkeypatch, None, existing=True)["run_id"]
+    before = snapshot(None, None, aws.db)[1]["runs"]
+    if timeout:
+        raw = {
+            "trigger_id": run_id,
+            "status": "failed",
+            "error": "codebuild_timed_out_without_result",
+            "steps": [],
+        }
+        aws.s3.add_response("get_object", {"Body": io.BytesIO(json.dumps(raw).encode())})
+    else:
+        aws.s3.add_client_error("get_object", "NoSuchKey")
+    error = aws.run("collect", run_id, ok=False)["error"]
+    assert ("Do not resubmit" in error) == timeout
+    (row,) = snapshot(None, None, aws.db)[1]["runs"]
+    assert [row] == before and row["status"] == "submitted"
+    assert "reconciliation" not in row and "error" not in row
 
 
 def test_partial_report(host, monkeypatch):

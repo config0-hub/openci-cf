@@ -34,7 +34,9 @@ function records(data){
     const state=inspection&&r.folder
       ? r.folder_status??(terminal?undefined:r.status)
       : executionNames[r.folder_status]==='Failed'?r.folder_status:r.status
-    const execution=r.reconciliation?'Unresolved':Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
+    const execution=r.reconciliation?'Unresolved'
+      : local&&state==='submitted'?'Submitted'
+      : Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
     const overallFailure=inspection&&runFailed&&execution!=='Failed'?'Overall run failed.':''
     const failed=execution==='Failed',running=execution==='In progress'
     const totals=operationNames.map(name=>r.changes?.filter(c=>c.Action===name).length||0)

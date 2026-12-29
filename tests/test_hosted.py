@@ -416,6 +416,7 @@ class Harness:
 def host(monkeypatch, tmp_path):
     for key, value in {
         "AWS_DEFAULT_REGION": REGION,
+        "AWS_REGION": REGION,
         "REGISTRATION": "secret",
         "REGISTRY": "runs",
         "WORKFLOW": "outer",

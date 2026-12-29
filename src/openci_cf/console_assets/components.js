@@ -175,6 +175,7 @@ function results(){
 }
 function result(r){
   if(r.reconciliation)return '<span class="risk">Do not resubmit</span>'
+  if(r.execution==='Submitted')return '<span class="muted">Awaiting verified result</span>'
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
   if(r.failed)return '<span class="bad">Failed</span>'

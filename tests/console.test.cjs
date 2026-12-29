@@ -67,6 +67,24 @@ test('local execution needs attention only after an uncertain error',()=>{
   assert.match(context.evidence(pending),/Reconcile stack events/)
 })
 
+test('local engine acknowledgement cannot distinguish pending from uncertain collection',()=>{
+  const submitted={status:'submitted',created_at:1}
+  const runs=[
+    {...submitted,run_id:'apply-id',action:'plan',operation:'CREATE',changes:[{Action:'Add'}]},
+    {...submitted,run_id:'destroy-id',action:'plan_destroy',operation:'DELETE',resources:[]}
+  ]
+  for(const r of context.records({source:'SQLite',at:2,runs})){
+    assert.equal(r.execution,'Submitted')
+    assert.ok(!r.failed&&!r.running)
+    assert.match(context.result(r),/Awaiting verified result/)
+    const detail=context.evidence(r)
+    assert.ok(detail.includes('openci-cf collect '+r.id))
+    assert.match(detail,/Do not resubmit or clear locks/)
+    assert.match(detail,/operator.*stack events and status/)
+  }
+  assert.equal(rows(submitted)[0].execution,'In progress')
+})
+
 test('partial report distinguishes stack evidence, folder outcomes and overall failure',()=>{
   const report={action:'report',status:'failed'}
   const [good,failed,missing]=rows(
