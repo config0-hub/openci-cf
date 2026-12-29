@@ -185,7 +185,7 @@ def issue(db, git, run, checked, target):
     }
     git.comment(
         intent["pr_number"],
-        f"OpenCI-CF {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"
+        f"openci-cf {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"
         f" at `{intent['commit_hash']}`. Confirm within ten minutes with "
         f"`cf {intent['action']} confirm {token}`\n\n```json\n{json.dumps(block)}\n```",
     )

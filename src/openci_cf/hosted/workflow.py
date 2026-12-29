@@ -188,7 +188,7 @@ def poll(db, run, folder):
 
 
 def summary(run, rows):
-    text = f"OpenCI-CF {run['action']} {run['status']} · `{run['run_id']}` at `{run['commit_hash']}`"
+    text = f"openci-cf {run['action']} {run['status']} · `{run['run_id']}` at `{run['commit_hash']}`"
     for row in rows:
         text += f"\n\n**`{row['folder']}`** {row.get('stack_status', row['status'])}"
         if "stack_id" in row:
@@ -324,4 +324,4 @@ def handler(event, context):
         return task(event)
     except WORKER_ERRORS + (Conflict, HTTPException, SubprocessError, yaml.YAMLError):
         # Avoid Lambda exception rendering of untrusted inputs and AWS messages.
-        raise RuntimeError("OpenCI-CF workflow task failed") from None
+        raise RuntimeError("openci-cf workflow task failed") from None

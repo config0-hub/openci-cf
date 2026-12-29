@@ -37,7 +37,7 @@ Config0 platform adoption remains separate work.
 
 * In Jiffy's `.original/jiffy-pkgs/config0_publisher/config0_publisher/resource/aws_executor.py`
   CloudFormation is mentioned as an infrastructure type. The concrete marker,
-  ARN, argument and output contract comes from the current authoring stack and
+  ARN, argument and output contract comes from the current authoring workflow and
   publisher. The older resource removal notes describe the legacy worker.
   The current two-pass helper is the integration target.
 * The 2026-12-25 decision **A run may change a resource that another run created**
@@ -53,7 +53,7 @@ Config0 platform adoption remains separate work.
 * `config0-worker/internal/rendered/replay.go` classifies CloudFormation nodes.
   `config0_cli/gitops/translate.py` and the SaaS API's
   `run_definition_lib/day_one_code.py` and `start_day_one_code.py` refuse
-  CloudFormation Create Replay. Use the current authored stack from
+  CloudFormation Create Replay. Use the current authored workflow from
   `config0.yaml`. The 2026-09-24 scripts decision also excludes arbitrary script
   replay. Removing a refusal alone would leave no reviewed execution path.
 * `config0_cli/gitops/pr_machine.py` emits `tf plan [--destroy] pipeline NAME`,

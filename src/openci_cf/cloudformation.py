@@ -366,7 +366,7 @@ def emit(prefix, result):
 
 
 def worker(env, approved=False):
-    """Run an authorized publisher order or a previously confirmed OpenCI plan."""
+    """Run an authorized publisher order or a previously confirmed openci-cf plan."""
     result = {"trigger_id": env.get("EXECUTION_ID"), "success": False}
     try:
         arn = env.get("CFN_STACK_ID") or None

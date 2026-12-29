@@ -1,1 +1,1 @@
-"""OpenCI for AWS CloudFormation."""
+"""openci-cf for AWS CloudFormation."""

@@ -93,12 +93,14 @@ registration or assumption service in this package.
 
 ## Config0's existing path
 
-These paths refer to the inspected Jiffy snapshot `t3-84755a3d`. Package paths
-below start at `src/packages/<package>/<package>/`. The current platform has
-its own **already authorized single-order** create/update and remove flow.
+Jiffy snapshot `t3-84755a3d` used `config0_core/stacks/` and `config0_stack_runtime`.
+The paths below use `config0_core/workflows/` and `config0_workflow_runtime` as of
+Config0 commit `07e5132de`. Short package paths start at `src/packages/<package>/`.
+
+Config0 has its own **already authorized single-order** create/update and remove flow.
 It does not run the standalone CLI. No platform change is installed here.
 
-1. `src/authoring/config0_core/stacks/_config0_configs/cloudformation_executor/_files/run.py`
+1. `src/authoring/config0_core/workflows/_config0_configs/cloudformation_executor/_files/run.py`
    takes `stack_name`, `aws_default_region`, `template_body` as strings.
    Optional `parameters` is a JSON object encoded as a string, `capabilities`
    is a list, `output_keys` is CSV and `timeout` defaults to 1650.
@@ -190,7 +192,8 @@ identity only, even if execution was interrupted before the terminal line.
    failed CREATE `install_unconfirmed=true`. Keep the last successful outputs
    on update failure. A missing ARN needs reconciliation. Never persist the engine
    envelope or inputs as outputs.
-3. Keep `config0_stack_runtime/resource_record.py` state-pointer classification
+3. Keep the state-pointer checks in
+   `src/packages/config0_workflow_runtime/config0_workflow_runtime/resource_record.py`
    and the authored `delete_resource` path. A stack ARN implies teardown.
    `ResourceRemoveHandler` uses the recorded driver, ARN and timeout.
    `_complete_destroy` deletes the exact row only after verified success.
@@ -199,7 +202,8 @@ identity only, even if execution was interrupted before the terminal line.
    `run_definition_lib/pipeline_run_placement.py`.
 4. Before rollout exercise Jiffy's `tests/authoring-guards/test_cloudformation_executor.py`,
    publisher `tests/unit/test_cloudformation.py`, CLI
-   `tests/unit/test_cloudformation_resource.py` and stack-runtime delete cases
+   `tests/unit/test_cloudformation_resource.py` and
+   `src/packages/config0_workflow_runtime/tests/unit/test_delete_resource.py`
    in its own authorized CI. Add fire/watch/finalize replay, truncated output,
    wrong-order and failed CREATE recovery cases against actual engine envelopes.
    Verify live role permissions and a disposable lifecycle separately. Those
