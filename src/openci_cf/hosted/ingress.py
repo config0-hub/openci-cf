@@ -13,8 +13,8 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..cloudformation import Failure, require
-from .github import GitHub, command, folders
-from .registry import Conflict, Registry, registration
+from .github import ClosedPullRequest, GitHub, command, folders
+from .registry import Conflict, Registry, registration, run_id_for
 
 
 def api(event, settings, raw):
@@ -61,7 +61,7 @@ def webhook(event, settings, raw):
     if (
         data["action"] != "created"
         or "pull_request" not in data["issue"]
-        or not data["comment"]["body"].strip().startswith("cf ")
+        or not re.match(r"cf(?: |$)", data["comment"]["body"].strip())
     ):
         return None
     pr, comment = data["issue"]["number"], data["comment"]
@@ -77,9 +77,22 @@ def webhook(event, settings, raw):
     )
     created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))
     require(created.tzinfo and -60 <= time.time() - created.timestamp() <= 600, "Stale delivery")
-    parsed = command(comment["body"])
     git = GitHub(settings)
-    sha = git.head(pr, actor)
+    try:
+        sha = git.head(pr, actor)
+        if data["issue"].get("state") == "closed":
+            raise ClosedPullRequest("Pull request closed or merged")
+    except ClosedPullRequest:
+        reject(git, pr, comment["id"], "Ignored because the pull request was closed or merged.")
+        raise
+    if comment["body"].strip() == "cf":
+        reject(git, pr, comment["id"], "Expected a command. " + HELP)
+        return None
+    try:
+        parsed = command(comment["body"])
+    except Failure as exc:
+        reject(git, pr, comment["id"], f"{exc}. {HELP}")
+        raise
     return comment["id"], dict(
         parsed,
         commit_hash=sha,
@@ -87,6 +100,20 @@ def webhook(event, settings, raw):
         actor=actor,
         notification_target={"type": "github_pr", "pr_number": pr},
     )
+
+
+HELP = (
+    "Post one command per comment. Try `cf plan FOLDER`, `cf report FOLDER` or `cf drift FOLDER`. "
+    "After review use `cf apply FOLDER`, then `cf apply confirm TOKEN`. "
+    "For deletion start with `cf plan --destroy FOLDER`. For pipelines use `cf plan pipeline NAME`."
+)
+
+
+def reject(git, pr, comment_id, message):
+    # Share the acceptance key so a replay after reopening cannot start a run.
+    pk = "run#" + run_id_for(git.settings, "github", comment_id)
+    if Registry().claim_reply(pk, "meta"):
+        git.comment(pr, "openci-cf · " + message)
 
 
 def response(code, **body):

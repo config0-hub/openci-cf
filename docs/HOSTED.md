@@ -137,6 +137,14 @@ cf destroy examples/demo
 cf destroy confirm 4567abcd
 ```
 
+For a signed, fresh command from an authorized operator, a syntax error or
+closed PR gets one attempted reply. Post a new comment after correcting it.
+Replaying a rejected comment cannot launch work after reopening the PR.
+Look for the run ID in the acceptance comment before the engine wait. The
+confirmation acknowledgement identifies the folder and grace period after
+token consumption. It does not prove dispatch or success. If a reply is
+missing, check the registry by command comment ID before taking further action.
+
 Read commands accept comma-separated folders. For a pipeline, put a file named
 `.openci_cf/pipelines/demo.yaml` at the pinned commit, for example
 
@@ -240,8 +248,11 @@ Reads use RequestResponse init-job
 with Lambda up to 800 seconds and CodeBuild above that. Mutations start the
 CodeBuild machine directly with string fields, derived numeric timeouts and a
 unique execution name. Acknowledgement never proves completion. The workflow
-polls `s3://<done>/<execution_id>/done` every 60 seconds. It checks object age,
-trigger, single step, exit, markers, digest, ARN and operation-specific evidence.
+polls `s3://<done>/<execution_id>/done` every 60 seconds. Only Poll retries
+transient Lambda service, SDK and throttling errors, up to three times. A
+repeated poll preserves terminal evidence. Submit has no retry. The controller
+checks object age, trigger, single step, exit, markers, digest, ARN and
+operation-specific evidence.
 CREATE and UPDATE depend on the worker's token-matched stack event and final
 read, except a stable no-change update. Delete requires exact absence or
 DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
@@ -252,31 +263,31 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   first-attempt client rejections also release it. A singular `error`,
   malformed acknowledgment, timeout or ambiguous duplicate execution keeps
   the lock until reconciliation.
-* A scoped EventBridge rule invokes the finalizer for ABORTED, FAILED and
+* A controller abort records the interruption before attempting a PR notice.
+  A scoped EventBridge rule invokes the registry-only finalizer for ABORTED, FAILED and
   TIMED_OUT Step Functions executions, including a stop during grace. It
   verifies the workflow and execution ARN, records infrastructure_error for
   unfinished runs and releases only undispatched or settled targets. Duplicate
   events preserve terminal outcomes and cannot release another run's locks.
+  This finalizer has no GitHub access, so a stopped workflow can end silently.
   Event delivery can be delayed or missed. Check the actual execution and
   registry before proceeding. A stopped workflow does not cancel an engine job.
 * Inspect the run, folder and `stack#<identity>/meta` rows and Step Functions
   execution by run ID. Preserve evidence. A missing or malformed answer, lost
-  acknowledgement or interrupted dispatch can retain an owner lock. Never
-  resubmit a mutation blindly. Verify controller and engine termination, the
-  done object and actual stack in AWS. Reconcile the ARN and pending review
-  under operator control. Only then conditionally remove that exact owner,
-  checking revision and incrementing it. Start a new plan. The service does
+  acknowledgement or interrupted dispatch can retain an owner lock even for
+  reads. A busy target has no automatic takeover when history expires.
+  Do not resubmit. Match the folder's `execution_id` to the engine execution
+  and done object. Verify controller and engine termination, stack events,
+  status and exact ARN. Reconcile the pending review under operator control.
+  If any result is uncertain, leave the lock in place. Only after reconciliation
+  may an authorized operator conditionally remove `owner` on that stack row,
+  requiring both the original run ID and observed `revision`, and incrementing
+  the revision in the same write. Stop on a conflict. Start a fresh plan. The service does
   no automated takeover, rollback, change-set cleanup or unconfirmed adoption.
 * A deleted target keeps its historical ARN as a tombstone for subsequent
   pipeline destroy previews. Remove stale ARN echoes before a new CREATE.
-  For a pending CREATE the runner describes the recorded ARN. It reuses a
-  change set only in REVIEW_IN_PROGRESS with the same inputs and a verified
-  executable review. Different inputs in that state need explicit cleanup.
-  If CREATE completed but output validation failed, correct the requested keys
-  and plan again. A stable stack gets a fresh UPDATE preview on the same ARN.
-  This does not grant credit for the failed confirmation. Inspect partial
-  failures before proceeding. The table is retained on stack
-  deletion. Run, folder and intent history expire via DynamoDB TTL after 90 days.
+  The table is retained on stack deletion. Run, folder and intent history
+  expire via DynamoDB TTL after 90 days.
   Stack identities persist. Checkpoint credit requires retained run evidence.
 * The initial release uses polling, one attempt per folder and bounded reviews.
   Job JSON must be under 120,000 bytes and review JSON under 90,000 characters.
@@ -285,3 +296,30 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   Check `notification_failed` and registry status. There is no S3 callback,
   arbitrary artifact API, GitHub App installer, automatic discovery or live
   deployment verification in the offline suite.
+
+### Recover a pending CREATE
+
+Run `cf report examples/demo` and have an operator compare the recorded ARN,
+stack status and change set in AWS with the run and folder evidence. Planning
+can reserve the name even if the first change set fails.
+
+* **Reopen the original review** only if those inputs are intended. For a saved,
+  executable change set in `REVIEW_IN_PROGRESS`, restore the exact template,
+  parameters and capabilities and post a fresh `cf plan examples/demo` (or full
+  pipeline plan). Applying that review would deploy the original inputs.
+* **Keep the edit or recover a failed first preview.** A failed preview can
+  leave a recorded ARN with no saved review to reopen, even after restoring
+  inputs. An UPDATE needs a stable stack. There is no automatic change
+  set replacement. If the ARN is missing or uncertain, stop for operator
+  reconciliation. Deleting outside the service alone can leave stale records.
+* **Only for an independently authorized stack deletion**, review
+  `cf plan --destroy examples/demo` against the exact ARN. Even an empty
+  inventory can represent a reserved stack. After review, `cf destroy examples/demo`
+  and `cf destroy confirm TOKEN` authorize deletion of the stack. All gates
+  and approval checks apply. The example disables mutations. If blocked,
+  stop and consult the operator. After verified success, remove stale ARN
+  echoes and post a new plan with the desired inputs.
+* For `ROLLBACK_COMPLETE`, consult the operator before any cleanup. If CREATE
+  completed but output validation failed, correct the requested keys and plan
+  again. A stable stack gets a fresh UPDATE preview on the same ARN. This
+  does not grant checkpoint credit for a failed confirmation.

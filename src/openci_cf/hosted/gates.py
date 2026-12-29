@@ -22,12 +22,24 @@ def binding(run):
     }
 
 
+def plan_command(run, intent=None):
+    source = intent or run
+    pipeline = source.get("checkpoint", {}).get("pipeline") or source.get("pipeline")
+    folders = source.get("selection") or source.get("folders") or ["FOLDER"]
+    scope = f"pipeline {pipeline}" if pipeline else ",".join(folders)
+    verb = "plan --destroy" if run["action"] == "destroy" else "plan"
+    return f"cf {verb} {scope}"
+
+
 def token_record(db, run):
     intent = db.get("intent#" + run["confirm"])
+    expected = binding(run)
+    head = expected.pop("commit_hash")
     require(
-        intent and all(intent[k] == v for k, v in binding(run).items()),
+        intent and all(intent[k] == v for k, v in expected.items()),
         "Wrong token",
     )
+    require(intent["commit_hash"] == head, f"Head moved. Replan with `{plan_command(run, intent)}`")
     issuer = db.get("run#" + intent["intent_run_id"])
     require(
         issuer["status"] == "succeeded" and issuer["intent_id"] == intent["intent_id"],
@@ -113,17 +125,18 @@ def checked_plan(db, git, run, configs, targets):
     require(source_id, "Missing plan")
     source = db.get("run#" + source_id)
     require(
-        source["action"] == PREVIEW[action]
+        source
+        and source["action"] == PREVIEW[action]
         and source["status"] == "succeeded"
         and source["notification_target"] == run["notification_target"]
-        and source["commit_hash"] == run["commit_hash"]
         and source["trigger_id"] == run["trigger_id"]
         and source["repo_name"] == run["repo_name"]
         and source["ingress_source"] == "github"
-        and source["created_at"] + 3600 > time.time()
         and source.get("pipeline") == checkpoint.get("pipeline"),
         "No current PR plan",
     )
+    require(source["commit_hash"] == run["commit_hash"], "Head moved")
+    require(source["created_at"] + 3600 > time.time(), "Plan expired")
     if checkpoint:
         require(
             source["selection"] == names
@@ -145,8 +158,9 @@ def checked_plan(db, git, run, configs, targets):
             "Plan superseded",
         )
         if name in names[index:]:
+            require(cfg[action] is True, f"Folder `{name}` blocks `{action}.allow`")
             require(
-                cfg[action] is True and settings["targets"][name].get(action) is True, "Folder blocked"
+                settings["targets"][name].get(action) is True, f"Target blocks {action} for `{name}`"
             )
         pins[name] = digest([row["pin"], row["operation"], row["plan"]])
     return dict(
@@ -198,7 +212,8 @@ def authorize(db, run, intent, checked, target, consume):
         "Intent superseded",
     )
     if consume:
-        require(intent["used"] is False and intent["expires_at"] > time.time(), "Token unavailable")
+        require(intent["used"] is False, "Token already used")
+        require(intent["expires_at"] > time.time(), "Token expired")
         intent.update(
             used=True, consumer=run["run_id"], ready_at=int(time.time()) + GRACE[run["action"]] + 1
         )

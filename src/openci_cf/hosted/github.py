@@ -10,7 +10,13 @@ from urllib.parse import quote
 import yaml
 
 from .. import config
-from ..cloudformation import require
+from ..cloudformation import Failure, require
+
+COMMENT_LIMIT = 60000
+
+
+class ClosedPullRequest(Failure):
+    pass
 
 
 def digest(value):
@@ -100,6 +106,8 @@ class GitHub:
         permission = self.request(f"collaborators/{quote(actor, safe='')}/permission")
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
         pull = self.request(f"pulls/{pr}")
+        if pull["state"] == "closed":
+            raise ClosedPullRequest("Pull request closed or merged")
         require(
             pull["state"] == "open"
             and pull["head"]["repo"]["full_name"] == self.repo
@@ -133,7 +141,7 @@ class GitHub:
         return sha
 
     def comment(self, pr, text):
-        require(len(text) < 60000, "Review too large")
+        require(len(text) < COMMENT_LIMIT, "Review too large")
         self.request(f"issues/{pr}/comments", {"body": text})
 
     def file(self, sha, name):

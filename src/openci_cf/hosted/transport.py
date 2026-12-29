@@ -168,12 +168,35 @@ def collect(row):
     return proof(row, json.loads(response["Body"].read()))
 
 
+def failure_reason(row, lines):
+    if not lines or not lines[-1].startswith(cf.RESULT):
+        return None
+    try:
+        terminal = json.loads(lines[-1][len(cf.RESULT) :])
+    except ValueError:
+        return None
+    if (
+        isinstance(terminal, dict)
+        and terminal.get("success") is False
+        and terminal.get("trigger_id") == row["execution_id"]
+        and all(terminal.get(k) == row[k] for k in ("action", "operation", "pin"))
+        and isinstance(terminal.get("error"), str)
+        and terminal["error"] in runner.PUBLIC_ERRORS
+    ):
+        return terminal["error"]
+    return None
+
+
 def proof(row, raw):
     validate_result(raw, row["execution_id"])
     if raw["status"] == "failed":
         evidence = {"status": "failed"}
-        if row["operation"] == "CREATE" and raw["steps"]:
+        if raw["steps"]:
             lines = raw["steps"][0]["output"].strip().splitlines()
+            if reason := failure_reason(row, lines):
+                evidence["reason"] = reason
+            if row["operation"] != "CREATE":
+                return evidence
             if lines and lines[0].startswith(cf.PREVIEW):
                 marker = json.loads(lines[0][len(cf.PREVIEW) :])
                 arn = marker["stack_id"]

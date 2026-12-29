@@ -137,6 +137,7 @@ class FakeStack:
 class Harness:
     comment_id = 0
     head = SHA
+    state = "open"
     now = 0
     approved = True
     invalid_ack = False
@@ -212,7 +213,7 @@ class Harness:
         if path == "pulls/7":
             repo = {"full_name": self.settings["repo"]}
             return {
-                "state": "open",
+                "state": self.state,
                 "head": {"sha": self.head, "repo": repo},
                 "base": {"ref": "main", "repo": repo},
                 "user": {"login": "author"},
@@ -348,14 +349,14 @@ class Harness:
             "requestContext": {"authorizer": {"iam": {"userArn": ROLE}}},
         }
 
-    def hook(self, text):
+    def hook(self, text, state="open"):
         self.comment_id += 1
         actor = {"login": "ci-service"}
         raw = json.dumps(
             {
                 "action": "created",
                 "repository": {"full_name": self.settings["repo"]},
-                "issue": {"number": 7, "pull_request": {}},
+                "issue": {"number": 7, "pull_request": {}, "state": state},
                 "sender": actor,
                 "comment": {
                     "id": self.comment_id,
@@ -491,6 +492,173 @@ def test_ingress_refusals(host):
     assert not host.outer
 
 
+@pytest.mark.parametrize("command", ["cf", "cf plna private", "cf plan", "cf apply confirm private"])
+def test_invalid_command_replies_once(host, command):
+    event = host.hook(command)
+    for _ in range(2):
+        assert ingress.handler(event, None)["statusCode"] == (200 if command == "cf" else 400)
+    (reply,) = host.comments
+    assert "cf plan " in reply and "confirm TOKEN" in reply and "private" not in reply
+    assert not host.outer
+
+
+def test_oversized_review_fails_with_short_reply(host, monkeypatch):
+    h = host
+    describe = h.stack.describe_change_set
+
+    def large(**kwargs):
+        page = describe(**kwargs)
+        page["Changes"] = [
+            {
+                "ResourceChange": {
+                    "Action": "Add",
+                    "LogicalResourceId": "Demo" + str(n),
+                    "ResourceType": "AWS::S3::Bucket",
+                    "Replacement": "False",
+                }
+            }
+            for n in range(420)
+        ]
+        return page
+
+    monkeypatch.setattr(h.stack, "describe_change_set", large)
+    run = h.run("cf plan " + FOLDER, "failed")
+    assert run["notification_failed"] and "Review too large" in h.comments[-1]
+    assert "cf apply" not in h.comments[-1]
+    h.run("cf apply " + FOLDER, "failed")
+
+
+@pytest.mark.parametrize("closed_at_creation", [False, True])
+def test_closed_pr_cannot_replay_confirmation(host, closed_at_creation):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    token = h.token()
+    event = h.hook("cf apply confirm " + token, "closed" if closed_at_creation else "open")
+    h.comments.clear()
+    h.state = "open" if closed_at_creation else "closed"
+    ingress.handler(event, None)
+    h.state = "open"
+    ingress.handler(event, None)
+    assert len(h.outer) == 2 and not h.db.get("intent#" + token)["used"]
+    assert len(h.comments) == 1 and "closed" in h.comments[0]
+
+
+@pytest.mark.parametrize("action,seconds", [("apply", 15), ("destroy", 60)])
+def test_confirmation_ack_before_grace(host, action, seconds):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    plan = "cf plan " if action == "apply" else "cf plan --destroy "
+    h.run(plan + FOLDER)
+    assert "accepted" in h.comments[-2] and h.run_id in h.comments[-2]
+    assert f"cf {action} {FOLDER}" in h.comments[-1]
+    h.run(f"cf {action} " + FOLDER)
+    token = h.token()
+    event = h.hook(f"cf {action} confirm " + token)
+    h.run_id = h.accept(event)["run_id"]
+    h.comments.clear()
+    prepared = h.step("prepare")
+    assert prepared["wait"] > seconds
+    assert h.db.get("intent#" + token)["consumer"] == h.run_id
+    assert not h.accept(event)["created"]
+    assert h.step("prepare") == prepared
+    (reply,) = h.comments
+    assert all(s in reply for s in (h.run_id, FOLDER, action, "accepted", f"{seconds} seconds"))
+    assert token not in reply and len(h.requests) == 1
+    h.now += prepared["wait"]
+    for _ in range(2):
+        assert h.step("submit", folder=FOLDER) == {"pending": True}
+    assert len(h.requests) == 2
+
+
+def test_moved_head_on_pipeline_confirm(host):
+    h = host
+    h.run("cf plan pipeline demo")
+    h.run("cf apply pipeline demo")
+    token = h.token()
+    h.head = "b" * 40
+    h.run("cf apply confirm " + token, "failed")
+    assert "Head moved" in h.comments[-1] and "cf plan pipeline demo" in h.comments[-1]
+    assert not h.db.get("intent#" + token)["used"]
+
+
+def test_lost_progress_reply_does_not_redrive(host, monkeypatch):
+    h = host
+    comment = github.GitHub.comment
+
+    def lost(git, pr, text):
+        comment(git, pr, text)
+        if "accepted" in text:
+            raise OSError("private")
+
+    monkeypatch.setattr(github.GitHub, "comment", lost)
+    event = h.hook("cf plan " + FOLDER)
+    h.run(event)
+    h.accept(event)
+    h.step("finish")
+    assert len(h.comments) == 2 and len(h.requests) == 1
+    assert "private" not in str(h.comments)
+
+
+def test_gate_names_folder_and_controls(host):
+    h = host
+    h.target["apply"] = False
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER, "failed")
+    assert FOLDER in h.comments[-1] and "Target" in h.comments[-1]
+    h.target["apply"] = True
+    h.data["apply"] = {"allow": False}
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER, "failed")
+    assert FOLDER in h.comments[-1] and "apply.allow" in h.comments[-1]
+
+
+def test_pr_abort_and_busy_preserve_uncertain_owner(host):
+    h = host
+    h.run_id = owner = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    h.step("prepare")
+    h.step("submit", folder=FOLDER)
+    h.comments.clear()
+    h.step("abort")
+    h.step("abort")
+    (reply,) = h.comments
+    assert "interrupted" in reply and owner in reply and "resubmit" in reply
+    h.run("cf plan " + FOLDER, "failed")
+    assert "Target busy" in h.comments[-1] and "lock" in h.comments[-1]
+    assert len(h.requests) == 1 and h.db.get("stack#" + h.target["identity"])["owner"] == owner
+
+
+def test_undisclosed_error_and_lost_result(host, monkeypatch):
+    h = host
+
+    def fail(*args):
+        raise Failure("private")
+
+    monkeypatch.setattr(transport, "collect", fail)
+    run = h.run_id = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    h.step("prepare")
+    h.step("submit", folder=FOLDER)
+    h.step("poll", folder=FOLDER)
+    h.step("finish")
+    assert "private" not in str([h.comments, h.db.table.scan()])
+    assert "resubmit" in h.comments[-1] and h.db.get("stack#" + h.target["identity"])["owner"] == run
+
+
+def test_poll_replay_preserves_terminal_evidence(host):
+    h = host
+    h.run_id = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    h.step("prepare")
+    h.step("submit", folder=FOLDER)
+    h.engine(h.requests[-1])
+    h.step("poll", folder=FOLDER)
+    row = h.db.get("run#" + h.run_id, folder_key(FOLDER))
+    assert h.step("poll", folder=FOLDER) == {"pending": False}
+    assert h.db.get("run#" + h.run_id, folder_key(FOLDER)) == row
+    h.step("finish")
+    assert len(h.requests) == 1
+
+
 def test_after_grace_head_recheck(host):
     h = host
     h.run("cf plan " + FOLDER)
@@ -506,16 +674,21 @@ def test_after_grace_head_recheck(host):
     assert h.db.get("run#" + h.run_id)["status"] == "failed"
     assert h.db.get("intent#" + token)["used"] is True
     assert h.stack.called is None
+    assert "Head moved" in h.comments[-1] and "cf plan " + FOLDER in h.comments[-1]
 
 
 def test_gates(host):
     h = host
+    h.run("cf apply pipeline demo", "failed")
+    assert "Missing plan" in h.comments[-1] and "cf plan pipeline demo" in h.comments[-1]
     h.run("cf plan pipeline demo")
     h.approved = False
     h.run("cf apply pipeline demo", "failed")
+    assert "Current approval required" in h.comments[-1]
     h.approved = True
     h.settings["enable_apply"] = False
     h.run("cf apply pipeline demo", "failed")
+    assert "Mutations disabled" in h.comments[-1]
     h.settings["enable_apply"] = True
     h.run("cf apply pipeline demo")
     token = h.token()
@@ -525,7 +698,11 @@ def test_gates(host):
     h.data = DATA.copy()
     h.now += 610
     h.run("cf apply confirm " + token, "failed")
+    assert "expired" in h.comments[-1]
     assert not h.db.get("intent#" + token)["used"]
+    h.now += 3600
+    h.run("cf apply pipeline demo", "failed")
+    assert "expired" in h.comments[-1] and "cf plan pipeline demo" in h.comments[-1]
 
 
 def test_bad_ack(host):
@@ -561,16 +738,21 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         ("destroy", "cf plan --destroy pipeline demo", h.second, h.stack, "DELETE"),
     ]:
         h.run(command)
+        assert f"Step 1 · **`{'other' if action == 'destroy' else FOLDER}`**" in h.comments[-1]
+        assert f"cf {action} pipeline demo step 1" in h.comments[-1]
         h.run(f"cf {action} pipeline demo step 2", "failed")
         h.run(f"cf {action} pipeline demo step 1")
         h.run(f"cf {action} confirm " + h.token())
         assert first.called == terminal and second.called != terminal
+        assert h.comments[-1].index(command) < h.comments[-1].index(f"cf {action} pipeline demo step 2")
         h.run(f"cf {action} pipeline demo step 2", "failed")
+        assert command in h.comments[-1]
         h.now += 2
         h.run(command)
         h.run(f"cf {action} pipeline demo step 2")
         h.run(f"cf {action} confirm " + h.token())
         assert second.called == terminal
+        assert "2/2" in h.comments[-1] and "step 3" not in h.comments[-1]
 
 
 def test_partial_create_and_failed_engine(host):
@@ -863,6 +1045,63 @@ def test_terminal_during_grace(host, status, monkeypatch):
     h.run("cf plan pipeline demo")
 
 
+def test_changed_pending_create_only_reopens_original_review(host, monkeypatch):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    token = h.token()
+    monkeypatch.setattr(h.stack, "create_change_set", lambda **kw: pytest.fail("replaced review"))
+    h.data["template_body"] += "\n# edit"
+    h.runner_exit = 1
+    h.run("cf plan " + FOLDER, "failed")
+    reply = h.comments[-1]
+    assert "REVIEW_IN_PROGRESS" in reply and "inputs changed" in reply
+    assert "original" in reply and "cf plan " + FOLDER in reply and "operator" in reply
+    h.run("cf apply confirm " + token, "failed")
+    h.runner_exit = 0
+    h.data = DATA.copy()
+    h.run("cf plan " + FOLDER)
+    assert h.row["plan"]["change_set_id"] == CHANGE and h.stack.called is None
+
+
+def test_failed_initial_create_has_no_saved_review(host, monkeypatch):
+    h = host
+    describe = h.stack.describe_change_set
+    monkeypatch.setattr(
+        h.stack,
+        "describe_change_set",
+        lambda **kw: dict(describe(**kw), Status="FAILED", StatusReason="private"),
+    )
+    h.runner_exit = 1
+    h.run("cf plan " + FOLDER, "failed")
+    first = h.comments[-1]
+    h.run("cf plan " + FOLDER, "failed")
+    assert "Change set not executable" in first and ARN in first
+    assert "REVIEW_IN_PROGRESS" in h.comments[-1]
+    for reply in (first, h.comments[-1]):
+        assert "no saved" in reply and "operator" in reply and "cf report " + FOLDER in reply
+        assert "private" not in reply
+    assert h.stack.called is None and "pending" not in h.db.get("stack#" + h.target["identity"])
+
+
+def test_failed_drift_has_safe_reason(host, monkeypatch):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    h.runner_exit = 1
+    detect = h.stack.describe_stack_drift_detection_status
+    monkeypatch.setattr(
+        h.stack,
+        "describe_stack_drift_detection_status",
+        lambda **kw: dict(detect(**kw), DetectionStatus="DETECTION_FAILED"),
+    )
+    run = h.run("cf drift " + FOLDER, "failed")
+    assert "drift_detected" not in run and "Drift detection incomplete" in h.comments[-1]
+    step = h.result["steps"][0]
+    step["output"] = step["output"].replace("Drift detection incomplete", "private")
+    assert "private" not in str(transport.proof(h.row, h.result))
+
+
 def test_replan_after_consumed_create(host, monkeypatch):
     h = host
     h.data["output_keys"] = ["Missing"]
@@ -871,6 +1110,7 @@ def test_replan_after_consumed_create(host, monkeypatch):
     h.runner_exit = 1
     h.run("cf apply confirm " + h.token(), "failed")
     assert h.stack.status == "CREATE_COMPLETE"
+    assert "Requested stack output missing" in h.comments[-1]
     assert h.db.get("stack#" + h.target["identity"])["install_unconfirmed"]
     h.runner_exit = 0
     h.data["output_keys"] = ["URL"]
@@ -1005,3 +1245,13 @@ def test_template_routes_workflow_failures_and_roles():
     permission = resources["FinalizerPermission"]["Properties"]
     assert permission["Principal"] == "events.amazonaws.com"
     assert permission["SourceArn"] == {"GetAtt": "TerminalEvents.Arn"}
+    states = resources["Workflow"]["Properties"]["Definition"]["States"]
+    tasks = states["Folders"]["ItemProcessor"]["States"]
+    assert "Retry" not in tasks["Submit"] and "Retry" not in states["Prepare"]
+    (retry,) = tasks["Poll"]["Retry"]
+    assert retry["MaxAttempts"] == 3 and set(retry["ErrorEquals"]) == {
+        "Lambda.ServiceException",
+        "Lambda.AWSLambdaException",
+        "Lambda.SdkClientException",
+        "Lambda.TooManyRequestsException",
+    }
