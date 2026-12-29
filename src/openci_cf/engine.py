@@ -15,6 +15,8 @@ from botocore.config import Config
 from . import cloudformation as cf
 from .publisher import read_cloudformation_result
 
+MAX_RESULT_BYTES = 1_000_000
+
 
 class ResourceRefused(cf.Failure):
     """The init job rejected package resources before dispatch."""
@@ -134,6 +136,24 @@ def validate_ack(response, trigger):
     cf.require(ack["status"] == "ok" and ack["trigger_id"] == trigger, "Invalid engine acknowledgement")
 
 
+def failure_class(raw):
+    """Return only stable engine labels. The finalizer context can contain secrets."""
+    error = raw.get("error", "")
+    label = error.partition(":")[0]
+    if label in {
+        "codebuild_timed_out_without_result",
+        "codebuild_stopped_without_result",
+        "codebuild_failed_without_result",
+        "codebuild_succeeded_without_result",
+        "codebuild_terminal_result_missing",
+        "sops_key_expired",
+    }:
+        return label
+    if error.startswith("execution timed out at "):
+        return "Engine execution timed out"
+    return None
+
+
 def validate_result(raw, trigger):
     """Validate the single-command XE contract before closing a standalone run."""
     invalid = "Malformed engine result"
@@ -143,7 +163,9 @@ def validate_result(raw, trigger):
     cf.require(status in ("succeeded", "failed") and isinstance(steps, list), invalid)
     if "error" in raw:
         error = raw["error"]
-        cf.require(status == "failed" and isinstance(error, str) and 0 < len(error) <= 2000, invalid)
+        cf.require(
+            status == "failed" and isinstance(error, str) and 0 < len(error) <= MAX_RESULT_BYTES, invalid
+        )
         if not steps:
             return  # CodeBuild finalizer or failure before the first command.
     cf.require(len(steps) == 1, invalid)
@@ -168,6 +190,39 @@ def validate_result(raw, trigger):
     )
 
 
+def reconcile(run):
+    return (
+        f"Run {run['run_id']} has an uncertain outcome for {run['stack_id']}. Do not resubmit. "
+        "Have an operator verify execution has stopped and reconcile stack events and status "
+        f"before using openci-cf abandon {run['run_id']}."
+    )
+
+
+def uncertain_failure(run, raw, reason):
+    # A CodeBuild finalizer has no worker evidence. Only a known pre-command
+    # failure can settle an empty result without observing CloudFormation.
+    if not raw["steps"]:
+        return reason != "sops_key_expired"
+    if reason:
+        return True
+    lines = raw["steps"][0]["output"].strip().splitlines()
+    if not lines or not lines[-1].startswith(cf.RESULT):
+        return True
+    try:
+        terminal = json.loads(lines[-1][len(cf.RESULT) :])
+    except ValueError:
+        return True
+    return (
+        not isinstance(terminal, dict)
+        or terminal.get("trigger_id") != run["run_id"]
+        or terminal.get("operation") != run["operation"]
+        or terminal.get("stack_id", run["stack_id"]) != run["stack_id"]
+        or terminal.get("success") is not False
+        or not isinstance(terminal.get("error"), str)
+        or terminal.get("error") not in cf.SETTLED_ERRORS
+    )
+
+
 def collect(store, run):
     cf.require(
         run["state"] in ("submitting", "submitted") and "done_key" in run, "No pending submission"
@@ -176,8 +231,13 @@ def collect(store, run):
     raw = json.loads(response["Body"].read())
     validate_result(raw, run["run_id"])
     if raw["status"] == "failed":
+        reason = failure_class(raw)
+        if uncertain_failure(run, raw, reason):
+            raise cf.Failure(f"{reason or 'Unverified engine failure'}. {reconcile(run)}")
         store.save(run, "failed")
-        raise cf.Failure("Engine reported failure. Inspect the recorded stack and engine execution.")
+        raise cf.Failure(
+            f"{reason or 'Engine reported failure'}. Inspect the recorded stack and engine execution."
+        )
     try:
         result = read_cloudformation_result(
             {"status": True, "execution_result": raw},

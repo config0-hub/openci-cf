@@ -11,6 +11,21 @@ else:
     import cloudformation as cf
 
 
+# Only fixed diagnostics cross the engine boundary, even for failed jobs.
+PUBLIC_ERRORS = {
+    "Pending CREATE inputs changed",
+    "Pending stack not stable",
+    "REVIEW_IN_PROGRESS without a saved CREATE review",
+    "ROLLBACK_COMPLETE",
+    "Stack not ready for update",
+    "Stack exists, refusing adoption",
+    *cf.SETTLED_ERRORS,
+    "Drift detection incomplete",
+    "CloudFormation deadline reached",
+    "CloudFormation operation failed",
+}
+
+
 def run(job):
     action = job["action"]
     operation = job["operation"]
@@ -40,8 +55,9 @@ def run(job):
         cf.validate_keys(keys)
         if action == "plan":
             cf.require(operation in ("CREATE", "UPDATE"), "Wrong plan")
-            before = stack.describe() if job.get("plan") else None
+            before = stack.describe() if job.get("plan") or operation == "UPDATE" else None
             if before and before["StackStatus"] == "REVIEW_IN_PROGRESS":
+                cf.require(job.get("plan"), "REVIEW_IN_PROGRESS without a saved CREATE review")
                 cf.require(job["reuse_allowed"], "Pending CREATE inputs changed")
                 plan = job["plan"]
                 result.update(change_set_id=plan["change_set_id"])
@@ -49,6 +65,8 @@ def run(job):
                 stack.recheck(plan)
             else:
                 if before:
+                    cf.require(before["StackStatus"] != "ROLLBACK_COMPLETE", "ROLLBACK_COMPLETE")
+                if job.get("plan"):
                     cf.require(before["StackStatus"] in cf.STABLE, "Pending stack not stable")
                     stack.operation = result["operation"] = "UPDATE"
                 cf.validate_inputs(*job["inputs"], keys)
@@ -80,9 +98,12 @@ def run(job):
         # Even selected output values stay off engine stdout and PRs.
         if "outputs" in result:
             result["output_keys"] = sorted(result.pop("outputs"))
-    except cf.WORKER_ERRORS:
+    except cf.WORKER_ERRORS as exc:
         result.pop("outputs", None)
-        result.update(success=False, error="CloudFormation operation failed")
+        reason = cf.mutation_error(stack, exc) if action in ("apply", "destroy") else cf.diagnostic(exc)
+        if reason not in PUBLIC_ERRORS:
+            reason = "CloudFormation operation failed"
+        result.update(success=False, error=reason)
     cf.emit(cf.RESULT, result)
     return 0 if result["success"] else 1
 

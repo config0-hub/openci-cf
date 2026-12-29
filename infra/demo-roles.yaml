@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Example target roles for the OpenCI-CF SSM parameter demo in this Region
+Description: Example target roles for the openci-cf SSM parameter demo in this Region
 Parameters:
   ControllerRoleArn: {Type: String}
   ExternalId: {Type: String, NoEcho: true, MinLength: 16}

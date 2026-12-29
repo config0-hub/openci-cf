@@ -15,10 +15,53 @@ from botocore.exceptions import ClientError
 from botocore.session import get_session
 
 from .. import cloudformation as cf
-from ..engine import ResourceRefused, seal, validate_ack, validate_result, validate_timeout
+from ..engine import (
+    MAX_RESULT_BYTES,
+    ResourceRefused,
+    failure_class,
+    seal,
+    validate_ack,
+    validate_result,
+    validate_timeout,
+)
 from . import runner
 
 MUTATIONS = ("apply", "destroy")
+
+
+def preview_session(job):
+    # STS intersects the role with the union of the session policies. Planning
+    # and drift can require reads of the underlying resources across services.
+    action = job["action"]
+    limits = {}
+    if action in ("plan", "drift"):
+        limits["PolicyArns"] = [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}]
+    if action == "drift":
+        # Allow the secret read handler through CloudFormation, never a direct runner read.
+        statements = [
+            {
+                "Effect": "Allow",
+                "Action": "secretsmanager:GetSecretValue",
+                "Resource": f"arn:aws:secretsmanager:{job['region']}:{job['account']}:secret:*",
+                "Condition": {"StringEquals": {"aws:CalledViaLast": "cloudformation.amazonaws.com"}},
+            }
+        ]
+    else:
+        actions = {
+            "plan": ["cloudformation:CreateChangeSet"],
+            "report": ["cloudformation:DescribeStacks"],
+            "plan_destroy": ["cloudformation:DescribeStacks", "cloudformation:ListStackResources"],
+        }[action]
+        regional = f"arn:aws:cloudformation:{job['region']}"
+        resources = [f"{regional}:{job['account']}:stack/{job['name']}/*"]
+        if action == "plan":
+            # CreateChangeSet also checks each AWS-managed transform used by the template.
+            resources.append(f"{regional}:aws:transform/*")
+        statements = [
+            {"Effect": "Allow", "Action": actions, "Resource": resource} for resource in resources
+        ]
+    limits["Policy"] = json.dumps({"Version": "2012-10-17", "Statement": statements})
+    return limits
 
 
 def credentials(settings, job, timeout):
@@ -45,6 +88,7 @@ def credentials(settings, job, timeout):
         RoleSessionName=job["execution_id"],
         ExternalId=external,
         DurationSeconds=max(900, timeout + 300),
+        **(preview_session(job) if role == read else {}),
     )["Credentials"]
     target = {
         "aws_access_key_id": session["AccessKeyId"],
@@ -162,18 +206,51 @@ def collect(row):
         raise
     cf.require(
         response["LastModified"].timestamp() >= row["submitted_at"]
-        and response["ContentLength"] <= 1000000,
+        and response["ContentLength"] <= MAX_RESULT_BYTES,
         "Stale or oversized marker",
     )
     return proof(row, json.loads(response["Body"].read()))
+
+
+def failure_reason(row, lines):
+    if not lines or not lines[-1].startswith(cf.RESULT):
+        return None
+    try:
+        terminal = json.loads(lines[-1][len(cf.RESULT) :])
+    except ValueError:
+        return None
+    if (
+        isinstance(terminal, dict)
+        and terminal.get("success") is False
+        and terminal.get("trigger_id") == row["execution_id"]
+        and all(terminal.get(k) == row[k] for k in ("action", "operation", "pin"))
+        and isinstance(terminal.get("error"), str)
+        and terminal["error"] in runner.PUBLIC_ERRORS
+    ):
+        return terminal["error"]
+    return None
 
 
 def proof(row, raw):
     validate_result(raw, row["execution_id"])
     if raw["status"] == "failed":
         evidence = {"status": "failed"}
-        if row["operation"] == "CREATE" and raw["steps"]:
+        reason = failure_class(raw)
+        if reason:
+            evidence["reason"] = reason
+        # A finalizer fallback or killed worker cannot show that an accepted
+        # CloudFormation operation stopped. Still recover a verified CREATE ARN.
+        if row["action"] in MUTATIONS and reason != "sops_key_expired" and (reason or not raw["steps"]):
+            evidence["status"] = "infrastructure_error"
+        if raw["steps"]:
             lines = raw["steps"][0]["output"].strip().splitlines()
+            terminal_error = failure_reason(row, lines)
+            if terminal_error:
+                evidence["reason"] = terminal_error
+            if row["action"] in MUTATIONS and terminal_error not in cf.SETTLED_ERRORS:
+                evidence["status"] = "infrastructure_error"
+            if row["operation"] != "CREATE":
+                return evidence
             if lines and lines[0].startswith(cf.PREVIEW):
                 marker = json.loads(lines[0][len(cf.PREVIEW) :])
                 arn = marker["stack_id"]

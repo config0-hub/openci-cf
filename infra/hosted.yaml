@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: OpenCI-CF single-repository controller for an existing execution engine
+Description: openci-cf single-repository controller for an existing execution engine
 Parameters:
   CodeBucket: {Type: String}
   CodeKey: {Type: String}
@@ -166,6 +166,15 @@ Resources:
                   Resource: !GetAtt Controller.Arn
                   Parameters: {phase: poll, run_id.$: $.run_id, folder.$: $.folder}
                   ResultPath: $.result
+                  Retry:
+                    - ErrorEquals:
+                        - Lambda.ServiceException
+                        - Lambda.AWSLambdaException
+                        - Lambda.SdkClientException
+                        - Lambda.TooManyRequestsException
+                      IntervalSeconds: 1
+                      MaxAttempts: 3
+                      BackoffRate: 2.0
                   Next: Pending
                 Done: {Type: Succeed}
             Catch:

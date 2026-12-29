@@ -1,6 +1,6 @@
 # AWS execution engine and Config0
 
-[Hosted OpenCI-CF](HOSTED.md) provides the GitOps service and deployment.
+[Hosted openci-cf](HOSTED.md) provides the GitOps service and deployment.
 This page covers two other entry paths. Choose one authority for a particular stack. Using
 separate local and Config0 journals for the same target can leave stale outputs,
 a row pointing at a deleted ARN or concurrent mutations.
@@ -10,7 +10,7 @@ a row pointing at a deleted ARN or concurrent mutations.
 The package works locally without Config0 or a deployed engine. For delegated
 execution, supply an existing aws-execution-engine installation supporting the
 KMS SimplePayload and a CodeBuild image with Python 3 and boto3. Install the
-`sops` CLI on the submitting host. The reference OpenCI-TF Dockerfile pins 3.9.4.
+`sops` CLI on the submitting host. The reference openci-tf Dockerfile pins 3.9.4.
 The checkout, journal, CLI, SOPS executable, AWS configuration, S3 package and
 result locations must all be controlled by the trusted operator.
 
@@ -45,7 +45,16 @@ The submitter records the result address before invocation, disables automatic
 Lambda retries, and leaves an ambiguous acknowledgement in `submitting`.
 `collect` performs one S3 read, with no new submission. A missing result
 returns a nonzero exit and leaves the run pending. Recheck the same ID when the
-marker arrives. A correlated failed engine result closes the run as failed.
+marker arrives. A verified preflight or terminal failure closes the run as failed.
+An uncertain CloudFormation submission, interrupted status check, engine
+timeout or CodeBuild fallback without worker evidence leaves the submission
+pending. Older workers could report a lost reply as `CloudFormation check failed`.
+Treat that diagnostic as uncertain. Even a stopped or failed build
+can leave CloudFormation running. Repeating `collect` on that fallback cannot
+resolve the stack outcome. Follow the [journal recovery steps](../README.md#multiple-folders-and-recovery).
+Upgrade hosted and standalone readers before upgrading a shared engine.
+Both legacy long errors and newer errors with `details omitted` retain their
+failure class.
 Malformed or mismatched success evidence cannot prove completion. Check the
 actual execution before any manual recovery.
 
@@ -86,19 +95,24 @@ policy, key rotation or cleanup runs here.
 
 CloudFormation also needs authority to operate on the underlying resources.
 Check existing stack service roles, transforms, required capabilities and
-account-specific constraints. Preview can execute macros. Separate permission
-to create change sets from authority to execute them or delete stacks. Supply
+account-specific constraints. A standalone plan can invoke a custom macro if
+the caller has permission to invoke its Lambda function. The function can have
+side effects during change-set creation, before approval. [Hosted plans](HOSTED.md#operator-installation)
+exclude custom Lambda macros. Separate permission to create change sets from
+authority to execute them or delete stacks. Supply
 credentials through the normal AWS chain locally. There is no target-role
 registration or assumption service in this package.
 
 ## Config0's existing path
 
-These paths refer to the inspected Jiffy snapshot `t3-84755a3d`. Package paths
-below start at `src/packages/<package>/<package>/`. The current platform has
-its own **already authorized single-order** create/update and remove flow.
+Jiffy snapshot `t3-84755a3d` used `config0_core/stacks/` and `config0_stack_runtime`.
+The paths below use `config0_core/workflows/` and `config0_workflow_runtime` as of
+Config0 commit `07e5132de`. Short package paths start at `src/packages/<package>/`.
+
+Config0 has its own **already authorized single-order** create/update and remove flow.
 It does not run the standalone CLI. No platform change is installed here.
 
-1. `src/authoring/config0_core/stacks/_config0_configs/cloudformation_executor/_files/run.py`
+1. `src/authoring/config0_core/workflows/_config0_configs/cloudformation_executor/_files/run.py`
    takes `stack_name`, `aws_default_region`, `template_body` as strings.
    Optional `parameters` is a JSON object encoded as a string, `capabilities`
    is a list, `output_keys` is CSV and `timeout` defaults to 1650.
@@ -190,7 +204,8 @@ identity only, even if execution was interrupted before the terminal line.
    failed CREATE `install_unconfirmed=true`. Keep the last successful outputs
    on update failure. A missing ARN needs reconciliation. Never persist the engine
    envelope or inputs as outputs.
-3. Keep `config0_stack_runtime/resource_record.py` state-pointer classification
+3. Keep the state-pointer checks in
+   `src/packages/config0_workflow_runtime/config0_workflow_runtime/resource_record.py`
    and the authored `delete_resource` path. A stack ARN implies teardown.
    `ResourceRemoveHandler` uses the recorded driver, ARN and timeout.
    `_complete_destroy` deletes the exact row only after verified success.
@@ -199,13 +214,14 @@ identity only, even if execution was interrupted before the terminal line.
    `run_definition_lib/pipeline_run_placement.py`.
 4. Before rollout exercise Jiffy's `tests/authoring-guards/test_cloudformation_executor.py`,
    publisher `tests/unit/test_cloudformation.py`, CLI
-   `tests/unit/test_cloudformation_resource.py` and stack-runtime delete cases
+   `tests/unit/test_cloudformation_resource.py` and
+   `src/packages/config0_workflow_runtime/tests/unit/test_delete_resource.py`
    in its own authorized CI. Add fire/watch/finalize replay, truncated output,
    wrong-order and failed CREATE recovery cases against actual engine envelopes.
    Verify live role permissions and a disposable lifecycle separately. Those
    suites and deployments were outside this package build.
 5. For reviewed GitOps execution, use the [hosted contract](HOSTED.md#config0-facing-contract).
-   Keep the native publisher and TF routing intact. Export the reviewed stack inputs,
+   Keep the native publisher and openci-tf routing intact. Export the reviewed stack inputs,
    route commands and registry watches explicitly by product, and reconcile placement
-   in Jiffy before enabling CF replay. Never feed repository-supplied approvals or
+   in Jiffy before enabling CloudFormation replay. Never feed repository-supplied approvals or
    stack IDs to the publisher or treat the CLI journal as a distributed store.

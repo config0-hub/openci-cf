@@ -1,15 +1,20 @@
-# OpenCI-CF
+# openci-cf
 
-OpenCI-CF is a Python package for reviewing and executing AWS CloudFormation changes.
-[Deploy the hosted service](docs/HOSTED.md) for Config0-compatible IAM reads,
-GitHub PR commands, DynamoDB history and execution through an existing AWS engine.
-The following guide covers the separate single-host CLI. Plan with a target AWS session,
+openci-cf reviews and executes AWS CloudFormation changes.
+For GitOps, use the [hosted setup](docs/HOSTED.md). It requires an existing
+aws-execution-engine installation and supports Config0-compatible IAM reads,
+GitHub PR commands and DynamoDB history.
+
+See [controller installation and removal](docs/INSTALL.md) for prerequisites,
+`just install`, `just verify`, `just uninstall` and `just verify-clean`.
+
+This guide covers the separate single-host CLI. Plan with a target AWS session,
 inspect the saved change set, then confirm execution locally or through an existing
 AWS execution engine. CloudFormation holds stack state. A private SQLite journal
 tracks the ARN, plans, confirmations and results.
 
 **Planning writes to AWS.** A CREATE change set can reserve the name and create a
-`REVIEW_IN_PROGRESS` stack. Planning never executes the change set. OpenCI-CF
+`REVIEW_IN_PROGRESS` stack. Planning never executes the change set. openci-cf
 does no automatic stack, change-set or artifact cleanup.
 
 ## Install and try the example
@@ -132,7 +137,7 @@ A single result is an object, multiple results form an array. A pipeline makes
 plans eligible only after every preview succeeds. Confirm each run ID separately
 in order. A failed prior checkpoint, superseded later plan or edited pipeline
 blocks progress. Replan dependent folders after upstream changes. See
-[feature mapping](docs/MAPPING.md) for differences from OpenCI-TF.
+[feature mapping](docs/MAPPING.md) for differences from openci-tf.
 
 Keep the private journal outside untrusted trees on a local filesystem.
 `--db PATH` before the verb overrides `OPENCI_CF_DB` and the default
@@ -150,8 +155,15 @@ successful runs available. Destroy waits for an in-progress deletion and only
 clears the local ARN after proof of absence or completion. Remove any obsolete
 explicit ARN from the config before a new CREATE.
 
-A hard stop can leave a busy run. For remote work, try `collect RUN_ID` first.
-Verify in the engine and AWS that no execution remains active. Only then use
+A hard stop, lost reply to `ExecuteChangeSet` or `DeleteStack`, or failed
+status read can leave a busy run. Even a refusal on an SDK retry cannot
+rule out acceptance of the first request.
+Do not resubmit. Use `openci-cf show RUN_ID` to check the recorded ARN,
+account, Region and operation. For remote work, try `openci-cf collect RUN_ID`
+and check the engine execution. A build can finish without a worker result
+while CloudFormation is still changing the stack. Have an operator compare
+stack events and status for that exact ARN, reconcile the outcome and verify
+that all work, including rollback, has stopped. Only then use
 `openci-cf abandon RUN_ID` to invalidate that local run and release the target
 for a fresh plan. This preserves the recorded ARN and leaves AWS untouched.
 If execution stopped before the ARN was recorded, reconcile AWS manually.
@@ -161,7 +173,7 @@ There is no distributed lock across separate journals.
 
 * [Engine and Config0 integration](docs/CONFIG0.md) covers roles, commands, the
   staged program, markers, proposed adoption steps and existing platform limits.
-* [OpenCI-TF mapping](docs/MAPPING.md) identifies implemented behavior and gaps.
+* [openci-tf mapping](docs/MAPPING.md) identifies implemented behavior and gaps.
 
 ```bash
 python -m pip install -r requirements-ci.txt

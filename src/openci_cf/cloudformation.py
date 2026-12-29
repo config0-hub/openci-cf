@@ -10,12 +10,26 @@ import time
 import uuid
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
 PREVIEW = "CONFIG0_CLOUDFORMATION_PREVIEW="
 RESULT = "CONFIG0_CLOUDFORMATION_RESULT="
 STABLE = {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"}
 DELETED = {"DELETE_COMPLETE", "NOT_FOUND"}
+# Older workers also emitted "CloudFormation check failed" on lost replies.
+SETTLED_CHECK = "CloudFormation check failed with no pending mutation"
+SETTLED_ERRORS = {
+    SETTLED_CHECK,
+    "Destroy inventory changed",
+    "Create no longer pending review",
+    "Stack changed",
+    "Change set review changed",
+    "Change set not executable",
+    "Requested stack output missing",
+    "DELETE_FAILED",
+    "Stack execution ended in ROLLBACK_COMPLETE",
+    "Stack execution ended in UPDATE_ROLLBACK_COMPLETE",
+}
 CAPABILITIES = ("CAPABILITY_IAM", "CAPABILITY_NAMED_IAM", "CAPABILITY_AUTO_EXPAND")
 
 
@@ -52,6 +66,45 @@ def diagnostic(exc):
             return f"{exc.operation_name}: {code}"
     # Input parsers, botocore and AWS status reasons may echo secrets.
     return type(exc).__name__
+
+
+def mutation_error(stack, exc):
+    reason = diagnostic(exc)
+    if stack and stack.mutation_pending:
+        if reason == "CloudFormation deadline reached":
+            return reason
+        return "CloudFormation operation failed"
+    return reason if reason in SETTLED_ERRORS else SETTLED_CHECK
+
+
+def definite_refusal(exc):
+    # A later refusal says nothing about the first attempt. Duplicate tokens,
+    # timeouts and unknown errors cannot establish rejection even on a 4xx.
+    metadata = exc.response.get("ResponseMetadata", {})
+    return (
+        exc.operation_name in ("ExecuteChangeSet", "DeleteStack")
+        and metadata.get("RetryAttempts") == 0
+        and 400 <= metadata.get("HTTPStatusCode", 0) < 500
+        and exc.response.get("Error", {}).get("Code")
+        in {
+            "AccessDenied",
+            "AccessDeniedException",
+            "UnauthorizedOperation",
+            "InvalidClientTokenId",
+            "ExpiredToken",
+            "ExpiredTokenException",
+            "SignatureDoesNotMatch",
+            "Throttling",
+            "ThrottlingException",
+            "RequestLimitExceeded",
+            "TooManyRequestsException",
+            "ValidationError",
+            "ValidationException",
+            "ChangeSetNotFound",
+            "InvalidChangeSetStatus",
+            "InsufficientCapabilitiesException",
+        }
+    )
 
 
 def validate_identity(account, region, name, arn=None):
@@ -123,6 +176,9 @@ class Stack:
         self.deadline = deadline
         self.token = "openci-" + str(uuid.uuid4())
         self.operation = operation
+        # Observation can fail after AWS accepted a request. A failed worker
+        # alone is then insufficient to release the target.
+        self.mutation_pending = False
         self.result = {"operation": operation, "trigger_id": trigger, "success": False}
 
     def check(self):
@@ -149,6 +205,20 @@ class Stack:
     def call(self, method, **kwargs):
         self.check()
         return getattr(self.client, method)(**kwargs)
+
+    def _submit_mutation(self, request, **kwargs):
+        self.check()
+        # The SDK can lose a response after CloudFormation accepts the call.
+        self.mutation_pending = True
+        try:
+            request(StackName=self.arn, ClientRequestToken=self.token, **kwargs)
+        except ParamValidationError:
+            self.mutation_pending = False
+            raise
+        except ClientError as exc:
+            if definite_refusal(exc):
+                self.mutation_pending = False
+            raise
 
     def pages(self, method, key, **args):
         seen = set()
@@ -299,12 +369,7 @@ class Stack:
         if plan["no_change"]:
             self.result["no_change"] = True
         else:
-            self.call(
-                "execute_change_set",
-                ChangeSetName=plan["change_set_id"],
-                StackName=self.arn,
-                ClientRequestToken=self.token,
-            )
+            self._submit_mutation(self.client.execute_change_set, ChangeSetName=plan["change_set_id"])
             while True:
                 self.wait()
                 events = self.pages("describe_stack_events", "StackEvents", StackName=self.arn)
@@ -320,9 +385,13 @@ class Stack:
                     None,
                 )
                 if status and not status.endswith("_IN_PROGRESS"):
-                    require(status == expected, f"Stack execution ended in {status}")
+                    if status != expected:
+                        self.mutation_pending = False
+                        raise Failure(f"Stack execution ended in {status}")
                     break
-        self.outputs(self.describe(), keys, STABLE if plan["no_change"] else {expected})
+        stack = self.describe()
+        self.mutation_pending = stack["StackStatus"].endswith("_IN_PROGRESS") and not plan["no_change"]
+        self.outputs(stack, keys, STABLE if plan["no_change"] else {expected})
 
     def outputs(self, stack, keys, allowed):
         require(stack["StackStatus"] in allowed, "Unexpected final stack status")
@@ -333,11 +402,14 @@ class Stack:
         )
 
     def delete(self, status):
-        if status not in DELETED | {"DELETE_IN_PROGRESS"}:
-            self.call("delete_stack", StackName=self.arn, ClientRequestToken=self.token)
-        while status not in DELETED:
+        if status == "DELETE_IN_PROGRESS":
+            self.mutation_pending = True
+        elif status not in DELETED:
+            self._submit_mutation(self.client.delete_stack)
+        while self.mutation_pending:
             self.wait()
             status = self.describe()["StackStatus"]
+            self.mutation_pending = status not in DELETED and status != "DELETE_FAILED"
             require(status != "DELETE_FAILED", "DELETE_FAILED")
         self.result.update(status=status, success=True)
 
@@ -366,8 +438,9 @@ def emit(prefix, result):
 
 
 def worker(env, approved=False):
-    """Run an authorized publisher order or a previously confirmed OpenCI plan."""
+    """Run an authorized publisher order or a previously confirmed openci-cf plan."""
     result = {"trigger_id": env.get("EXECUTION_ID"), "success": False}
+    stack = None
     try:
         arn = env.get("CFN_STACK_ID") or None
         op = {"create": "UPDATE" if arn else "CREATE", "destroy": "DELETE"}[env["METHOD"]]
@@ -414,7 +487,7 @@ def worker(env, approved=False):
         else:
             stack.execute(plan, keys)
     except WORKER_ERRORS as exc:
-        result["error"] = diagnostic(exc)
+        result["error"] = mutation_error(stack, exc) if approved else diagnostic(exc)
     emit(RESULT, result)
     return 0 if result["success"] else 1
 
