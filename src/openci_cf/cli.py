@@ -119,6 +119,7 @@ def mutate(store, args):
     run = store.approval(args.action, value, confirm, check, args.engine)
     if not confirm:
         return run
+    stack = None
     try:
         time.sleep(60 if args.action == "destroy" else 15)
         store.after_grace(run, check, args.engine)
@@ -135,6 +136,9 @@ def mutate(store, args):
         return run
     except (Exception, KeyboardInterrupt) as exc:
         run["error"] = cf.diagnostic(exc)
+        if stack and stack.mutation_pending:
+            store.save(run, "executing")
+            raise cf.Failure(engine.reconcile(run)) from exc
         # Once invoke may have happened, keep the same trigger for collection.
         pending = run.get("state") == "submitting" and not isinstance(exc, engine.ResourceRefused)
         store.save(run, "submitting" if pending else "failed")

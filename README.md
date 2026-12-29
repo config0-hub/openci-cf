@@ -155,8 +155,13 @@ successful runs available. Destroy waits for an in-progress deletion and only
 clears the local ARN after proof of absence or completion. Remove any obsolete
 explicit ARN from the config before a new CREATE.
 
-A hard stop can leave a busy run. For remote work, try `collect RUN_ID` first.
-Verify in the engine and AWS that no execution remains active. Only then use
+A hard stop or a failed status read after submission can leave a busy run.
+Do not resubmit. Use `openci-cf show RUN_ID` to check the recorded ARN,
+account, Region and operation. For remote work, try `openci-cf collect RUN_ID`
+and check the engine execution. A build can finish without a worker result
+while CloudFormation is still changing the stack. Have an operator compare
+stack events and status for that exact ARN, reconcile the outcome and verify
+that all work, including rollback, has stopped. Only then use
 `openci-cf abandon RUN_ID` to invalidate that local run and release the target
 for a fresh plan. This preserves the recorded ARN and leaves AWS untouched.
 If execution stopped before the ARN was recorded, reconcile AWS manually.

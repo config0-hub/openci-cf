@@ -19,13 +19,7 @@ PUBLIC_ERRORS = {
     "ROLLBACK_COMPLETE",
     "Stack not ready for update",
     "Stack exists, refusing adoption",
-    "Change set not executable",
-    "Create no longer pending review",
-    "Stack changed",
-    "Change set review changed",
-    "Requested stack output missing",
-    "Destroy inventory changed",
-    "DELETE_FAILED",
+    *cf.SETTLED_ERRORS,
     "Drift detection incomplete",
     "CloudFormation deadline reached",
     "CloudFormation operation failed",
@@ -106,10 +100,10 @@ def run(job):
             result["output_keys"] = sorted(result.pop("outputs"))
     except cf.WORKER_ERRORS as exc:
         result.pop("outputs", None)
-        reason = str(exc) if isinstance(exc, cf.Failure) else ""
-        result.update(
-            success=False, error=reason if reason in PUBLIC_ERRORS else "CloudFormation operation failed"
-        )
+        reason = cf.mutation_error(stack, exc) if action in ("apply", "destroy") else cf.diagnostic(exc)
+        if reason not in PUBLIC_ERRORS:
+            reason = "CloudFormation operation failed"
+        result.update(success=False, error=reason)
     cf.emit(cf.RESULT, result)
     return 0 if result["success"] else 1
 

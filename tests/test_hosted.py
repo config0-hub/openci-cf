@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 from conftest import ACCOUNT, ARN, CHANGE, DATA, NAME, REGION
 from moto import mock_aws
 
@@ -1139,6 +1139,56 @@ def test_mutation_timeout_keeps_owner(host, monkeypatch, action, marker):
     assert "Do not resubmit" in h.comments[-1] and ARN in h.comments[-1]
     h.run(plan, "failed")
     assert "Target busy" in h.comments[-1] and len(h.requests) == 2
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+@pytest.mark.parametrize("failure", ["preflight", "observation", "terminal"])
+def test_mutation_read_failure_ownership(host, monkeypatch, action, failure):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    applying = action == "apply"
+    h.run(("cf plan " if applying else "cf plan --destroy ") + FOLDER)
+    h.run(f"cf {action} {FOLDER}")
+    token = h.token()
+    request = "execute_change_set" if applying else "delete_stack"
+    observe = "describe_stack_events" if applying else "describe_stacks"
+    original = getattr(h.stack, request)
+
+    def timeout(**kwargs):
+        raise ReadTimeoutError(endpoint_url="https://private.invalid")
+
+    def accept(**kwargs):
+        original(**kwargs)
+        if failure == "terminal":
+            h.stack.status = "UPDATE_ROLLBACK_COMPLETE" if applying else "DELETE_FAILED"
+        else:
+            h.stack.status = h.stack.called + "_IN_PROGRESS"
+            monkeypatch.setattr(h.stack, observe, timeout)
+
+    if failure == "preflight":
+        monkeypatch.setattr(h.stack, "describe_stacks", timeout)
+    else:
+        monkeypatch.setattr(h.stack, request, accept)
+    h.runner_exit = 1
+    unknown = failure == "observation"
+    run = h.run(f"cf {action} confirm {token}", "infrastructure_error" if unknown else "failed")
+    assert h.db.get("intent#" + token)["used"]
+    assert (h.stack.called is None) is (failure == "preflight")
+    h.step("finish")
+    target = h.db.get("stack#" + h.target["identity"])
+    assert "mutation_run_id" not in target
+    assert "private" not in str((h.row, h.comments))
+    if unknown:
+        assert h.stack.status == ("UPDATE_IN_PROGRESS" if applying else "DELETE_IN_PROGRESS")
+        assert target["owner"] == run["run_id"]
+        assert all(
+            word in h.comments[-1] for word in ("operator", "Do not resubmit", ARN, run["run_id"])
+        )
+        h.run("cf plan --destroy " + FOLDER, "failed")
+        assert "Target busy" in h.comments[-1] and len(h.requests) == 2
+    else:
+        assert "owner" not in target and "Do not resubmit" not in h.comments[-1]
 
 
 def test_long_failure_class_and_object_limit(host):

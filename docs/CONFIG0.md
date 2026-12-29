@@ -45,10 +45,14 @@ The submitter records the result address before invocation, disables automatic
 Lambda retries, and leaves an ambiguous acknowledgement in `submitting`.
 `collect` performs one S3 read, with no new submission. A missing result
 returns a nonzero exit and leaves the run pending. Recheck the same ID when the
-marker arrives. A correlated worker failure normally closes the run as failed.
-An engine timeout or an unrecognized failure with no steps leaves the run
-pending. Check the recorded ARN, stack events and engine execution. Use
-`abandon` only after reconciling the outcome and verifying that work has stopped.
+marker arrives. A verified preflight or terminal failure closes the run as failed.
+An interrupted status check, engine timeout or CodeBuild fallback with no
+worker result leaves the submission pending. Even a stopped or failed build
+can leave CloudFormation running. Repeating `collect` on that fallback cannot
+resolve the stack outcome. Follow the [journal recovery steps](../README.md#multiple-folders-and-recovery).
+Upgrade hosted and standalone readers before upgrading a shared engine.
+Both legacy long errors and newer errors with `details omitted` retain their
+failure class.
 Malformed or mismatched success evidence cannot prove completion. Check the
 actual execution before any manual recovery.
 

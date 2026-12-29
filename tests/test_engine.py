@@ -17,6 +17,7 @@ from conftest import (
     ARN,
     BODY,
     CHANGE,
+    DATA,
     NAME,
     REGION,
     describe,
@@ -272,12 +273,14 @@ def test_seal_refuses_plaintext(monkeypatch):
         engine.seal({"AWS_SESSION_TOKEN": "plain"}, "key")
 
 
-def staged_delete(aws, monkeypatch, ack, timeout=1650):
-    from conftest import DATA
-
+def staged_delete(aws, monkeypatch, ack, timeout=1650, *, existing=False):
     aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN, timeout=timeout)))
     aws.caller()
-    missing(aws, ARN)
+    if existing:
+        describe(aws)
+        aws.cf.add_response("list_stack_resources", {"StackResourceSummaries": []})
+    else:
+        missing(aws, ARN)
     plan = aws.run("plan", "--destroy", aws.config)
     run_id = plan["run_id"]
     token = aws.run("destroy", run_id)["confirm"]
@@ -402,12 +405,61 @@ def test_collect_requires_one_complete_step_and_consistent_result(aws, monkeypat
     assert collect(valid, ok=True) == "succeeded"
 
 
-def test_codebuild_failed_fallback_closes_run(aws, monkeypatch):
+@pytest.mark.parametrize("status", ["failed", "stopped", "timed_out"])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "",
+        ": details omitted",
+        ': terminal_context={"Cause":"private"}',
+        ": terminal_context=" + json.dumps({"Cause": "private" * 400}),
+    ],
+    ids=["bare", "bounded", "short", "legacy"],
+)
+def test_remote_fallback_after_delete_keeps_target_busy(aws, monkeypatch, status, suffix):
+    run = staged_delete(aws, monkeypatch, None, existing=True)
+    trigger = run["run_id"]
+    monkeypatch.chdir(aws.db.parent)
+    Path("approved.json").write_text(json.dumps(run["plan"]))
+    aws.caller()
+    describe(aws)
+    aws.cf.add_response("list_stack_resources", {"StackResourceSummaries": []})
+    aws.cf.add_response("delete_stack", {}, {"StackName": ARN, "ClientRequestToken": ANY})
+
+    def stop(stack):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cf.Stack, "wait", stop)
+    with pytest.raises(KeyboardInterrupt):
+        cf.worker(dict(env("destroy"), CFN_STACK_ID=ARN, EXECUTION_ID=trigger), approved=True)
+    label = f"codebuild_{status}_without_result"
+    raw = {
+        "trigger_id": trigger,
+        "status": "failed",
+        "error": label + suffix,
+        "steps": [],
+    }
+    for _ in range(2):
+        aws.s3.add_response("get_object", {"Body": io.BytesIO(json.dumps(raw).encode())})
+        error = aws.run("collect", trigger, ok=False)["error"]
+        assert all(
+            part in error for part in (label, "Do not resubmit", ARN, f"openci-cf abandon {trigger}")
+        )
+        assert aws.run("show", trigger)["state"] == "submitted"
+    assert "Target busy" in aws.run("plan", "--destroy", aws.config, ok=False)["error"]
+    # After operator reconciliation the existing local recovery command releases the target.
+    assert aws.run("abandon", trigger)["state"] == "abandoned"
+    aws.caller()
+    missing(aws, ARN)
+    assert aws.run("plan", "--destroy", aws.config)["state"] == "ready"
+
+
+def test_remote_precommand_failure_releases_target(aws, monkeypatch):
     run = staged_delete(aws, monkeypatch, None)
     raw = {
         "trigger_id": run["run_id"],
         "status": "failed",
-        "error": "codebuild_failed_without_result",
+        "error": "sops_key_expired: private",
         "steps": [],
     }
     aws.s3.add_response("get_object", {"Body": io.BytesIO(json.dumps(raw).encode())})
@@ -415,20 +467,79 @@ def test_codebuild_failed_fallback_closes_run(aws, monkeypatch):
     assert aws.run("show", run["run_id"])["state"] == "failed"
 
 
-@pytest.mark.parametrize("length", [1, 3000])
-def test_remote_timeout_keeps_target_busy(aws, monkeypatch, length):
-    run = staged_delete(aws, monkeypatch, None)
-    context = {"Cause": "private" + "x" * length, "Error": "States.Timeout"}
-    raw = {
-        "trigger_id": run["run_id"],
-        "status": "failed",
-        "error": "codebuild_timed_out_without_result: terminal_context=" + json.dumps(context),
-        "steps": [],
-    }
+@pytest.mark.parametrize(
+    "diagnostic, expected",
+    [
+        ("DescribeStacks: AccessDenied", "submitted"),
+        ("ReadTimeoutError", "submitted"),
+        ("DELETE_FAILED", "failed"),
+        ("Destroy inventory changed", "failed"),
+    ],
+)
+def test_legacy_worker_failure_evidence(aws, monkeypatch, diagnostic, expected):
+    run = staged_delete(aws, monkeypatch, None, existing=True)
+    trigger = run["run_id"]
+    output = cf.RESULT + json.dumps(
+        {
+            "trigger_id": trigger,
+            "operation": "DELETE",
+            "stack_id": ARN,
+            "success": False,
+            "error": diagnostic,
+        }
+    )
+    raw = envelope(output, False, trigger)["execution_result"]
     aws.s3.add_response("get_object", {"Body": io.BytesIO(json.dumps(raw).encode())})
-    error = aws.run("collect", run["run_id"], ok=False)["error"]
-    assert "codebuild_timed_out_without_result" in error
-    assert aws.run("show", run["run_id"])["state"] == "submitted"
+    aws.run("collect", trigger, ok=False)
+    assert aws.run("show", trigger)["state"] == expected
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("verb", ["apply", "destroy"])
+def test_observation_after_acceptance_keeps_journal_busy(aws, monkeypatch, capsys, verb, remote):
+    aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN)))
+    applying = verb == "apply"
+    if applying:
+        preview(aws, "UPDATE")
+        plan = aws.run("plan", aws.config)
+    else:
+        aws.caller()
+        describe(aws)
+        aws.cf.add_response("list_stack_resources", {"StackResourceSummaries": []})
+        plan = aws.run("plan", "--destroy", aws.config)
+    trigger = plan["run_id"]
+    token = aws.run(verb, trigger)["confirm"]
+    if remote:
+        monkeypatch.setenv("CONFIG0_ENGINE_INTERNAL_BUCKET", "internal")
+        monkeypatch.setenv("CONFIG0_ENGINE_DONE_BUCKET", "done")
+        monkeypatch.setattr(engine, "package", lambda run: b"sealed")
+        aws.s3.add_response("put_object", {})
+        ack = json.dumps({"status": "ok", "trigger_id": trigger}).encode()
+        aws.fn.add_response("invoke", {"StatusCode": 200, "Payload": io.BytesIO(ack)})
+        aws.run(verb, "confirm", token, "--engine")
+    aws.caller()
+    describe(aws)
+    if applying:
+        review(aws)
+        aws.cf.add_response("execute_change_set", {})
+        observe = "describe_stack_events"
+    else:
+        aws.cf.add_response("list_stack_resources", {"StackResourceSummaries": []})
+        aws.cf.add_response("delete_stack", {})
+        observe = "describe_stacks"
+    aws.cf.add_client_error(observe, "AccessDenied", "private", expected_params={"StackName": ARN})
+    if remote:
+        monkeypatch.chdir(aws.db.parent)
+        Path("approved.json").write_text(json.dumps(plan["plan"]))
+        values = dict(env("create" if applying else "destroy"), CFN_STACK_ID=ARN, EXECUTION_ID=trigger)
+        assert cf.worker(values, approved=True) == 1
+        raw = envelope(capsys.readouterr().out, False, trigger)["execution_result"]
+        aws.s3.add_response("get_object", {"Body": io.BytesIO(json.dumps(raw).encode())})
+        error = aws.run("collect", trigger, ok=False)["error"]
+    else:
+        error = aws.run(verb, "confirm", token, ok=False)["error"]
+    assert aws.run("show", trigger)["state"] == ("submitted" if remote else "executing")
+    assert "Do not resubmit" in error and "operator" in error
     assert "Target busy" in aws.run("plan", "--destroy", aws.config, ok=False)["error"]
 
 

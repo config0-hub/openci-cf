@@ -304,10 +304,12 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   first-attempt client rejections also release it. A singular `error`,
   malformed acknowledgment, timeout or ambiguous duplicate execution keeps
   the lock until reconciliation.
-* An engine failure can arrive after CloudFormation accepted a mutation.
-  A CodeBuild fallback without worker evidence, a killed command or a worker
-  deadline can leave apply or destroy in `infrastructure_error` with the owner
-  lock held. A verified partial CREATE marker preserves the ARN for recovery.
+* CloudFormation can continue an update or deletion after the worker loses
+  access to stack events or status. A failed observation, a CodeBuild fallback
+  without worker evidence, a killed command or a worker deadline can leave
+  apply or destroy in `infrastructure_error` with the owner lock held.
+  A failed preflight or an observed terminal failure such as `DELETE_FAILED`
+  releases the lock. A verified partial CREATE marker preserves the ARN for recovery.
   It grants no checkpoint credit. The controller accepts done objects up to
   1,000,000 bytes and reports recognized failure labels without the private
   build context. Reconcile before retrying even if the engine is terminal.
@@ -325,8 +327,11 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   acknowledgement or interrupted dispatch can retain an owner lock even for
   reads. A busy target has no automatic takeover when history expires.
   Do not resubmit. Match the folder's `execution_id` to the engine execution
-  and done object. Verify controller and engine termination, stack events,
-  status and exact ARN. Reconcile the pending review under operator control.
+  and done object. Verify controller and engine termination. While the target
+  is locked, even `cf report` cannot acquire it. Have an authorized operator
+  inspect CloudFormation directly using the recorded ARN, account and Region.
+  Compare stack events and current status with the run. Wait for any update,
+  rollback or deletion to finish and reconcile the pending review.
   If any result is uncertain, leave the lock in place. Only after reconciliation
   may an authorized operator conditionally remove `owner` on that stack row,
   requiring both the original run ID and observed `revision`, and incrementing

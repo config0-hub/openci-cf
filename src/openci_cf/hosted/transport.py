@@ -235,10 +235,7 @@ def proof(row, raw):
             terminal_error = failure_reason(row, lines)
             if terminal_error:
                 evidence["reason"] = terminal_error
-            if row["action"] in MUTATIONS and terminal_error in (
-                None,
-                "CloudFormation deadline reached",
-            ):
+            if row["action"] in MUTATIONS and terminal_error not in cf.SETTLED_ERRORS:
                 evidence["status"] = "infrastructure_error"
             if row["operation"] != "CREATE":
                 return evidence

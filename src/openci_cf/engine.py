@@ -190,6 +190,39 @@ def validate_result(raw, trigger):
     )
 
 
+def reconcile(run):
+    return (
+        f"Run {run['run_id']} has an uncertain outcome for {run['stack_id']}. Do not resubmit. "
+        "Have an operator verify execution has stopped and reconcile stack events and status "
+        f"before using openci-cf abandon {run['run_id']}."
+    )
+
+
+def uncertain_failure(run, raw, reason):
+    # A CodeBuild finalizer has no worker evidence. Only a known pre-command
+    # failure can settle an empty result without observing CloudFormation.
+    if not raw["steps"]:
+        return reason != "sops_key_expired"
+    if reason:
+        return True
+    lines = raw["steps"][0]["output"].strip().splitlines()
+    if not lines or not lines[-1].startswith(cf.RESULT):
+        return True
+    try:
+        terminal = json.loads(lines[-1][len(cf.RESULT) :])
+    except ValueError:
+        return True
+    return (
+        not isinstance(terminal, dict)
+        or terminal.get("trigger_id") != run["run_id"]
+        or terminal.get("operation") != run["operation"]
+        or terminal.get("stack_id", run["stack_id"]) != run["stack_id"]
+        or terminal.get("success") is not False
+        or not isinstance(terminal.get("error"), str)
+        or terminal.get("error") not in cf.SETTLED_ERRORS
+    )
+
+
 def collect(store, run):
     cf.require(
         run["state"] in ("submitting", "submitted") and "done_key" in run, "No pending submission"
@@ -199,10 +232,8 @@ def collect(store, run):
     validate_result(raw, run["run_id"])
     if raw["status"] == "failed":
         reason = failure_class(raw)
-        if reason in ("codebuild_timed_out_without_result", "Engine execution timed out"):
-            raise cf.Failure(f"{reason}. Reconcile the engine and stack before releasing this target.")
-        if not raw["steps"] and not reason:
-            raise cf.Failure("Unverified engine failure. Reconcile the engine and stack.")
+        if uncertain_failure(run, raw, reason):
+            raise cf.Failure(f"{reason or 'Unverified engine failure'}. {reconcile(run)}")
         store.save(run, "failed")
         raise cf.Failure(
             f"{reason or 'Engine reported failure'}. Inspect the recorded stack and engine execution."
