@@ -99,3 +99,25 @@ test('partial report distinguishes stack evidence, folder outcomes and overall f
   assert.equal(missing.execution,'Unknown')
   assert.equal(context.detailFor([good,failed,missing],'abc').execution,'Failed')
 })
+
+test('search finds the unresolved apply by the Stack ARN displayed in detail',()=>{
+  const arn='arn:aws:cloudformation:us-east-1:123456789012:stack/example/abc-123'
+  const [plan,apply]=rows(
+    {stack_id:arn},
+    {run_id:'def',action:'apply',status:'infrastructure_error',arn,reconciliation:'Do not resubmit.'})
+  Object.assign(context,{rows:[plan,apply],state:{query:arn},isDrift:()=>false})
+  const matches=context.scopeRows()
+  assert.deepEqual(matches,[plan,apply])
+  assert.deepEqual(matches.filter(r=>r.attention),[apply])
+})
+
+test('refresh keeps the execution filter selectable after the last active run finishes',()=>{
+  Object.assign(context,{rows:rows({status:'running'}),state:{query:'',execution:'In progress'},isDrift:()=>false})
+  assert.equal(context.scopeRows().length,1)
+  context.rows=rows({status:'succeeded'})
+  assert.equal(context.scopeRows().length,0)
+  const options=vm.runInContext("select('execution','Execution',values('execution'))",context)
+  assert.match(options,/<option selected>In progress<\/option>/)
+  context.state.execution=''
+  assert.equal(context.scopeRows().length,1)
+})

@@ -68,6 +68,7 @@ const more=()=>[
 const filterCount=()=>more().filter(([k])=>state[k]).length
 const filtered=()=>!!(state.query||state.repo||filterCount()||state.group!=='all')
 function select(field,label,options,first){
+  if(state[field]&&!options.includes(state[field]))options=[...options,state[field]]
   return `<select aria-label="${label}" data-filter="${field}"><option value="">${first||'All'}</option>${options.map(v=>`<option ${state[field]===v?'selected':''}>${esc(v)}</option>`).join('')}</select>`
 }
 const mapMode=()=>!isDrift()&&state.layout==='map'
@@ -140,7 +141,7 @@ function scopeRows(){
   return base.filter(r=>{
     if(['repo','region','execution','verb'].some(k=>state[k]&&r[k]!==state[k]))return false
     if(state.when&&snapshot-r.time>({'Last hour':1,'Last 24 hours':24,'Last 3 days':72}[state.when]*36e5))return false
-    const text=[r.id,r.sha,r.repo,r.actor,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.finding,r.risk?'risky':'',r.stack_id,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline].join(' ').toLowerCase()
+    const text=[r.id,r.sha,r.repo,r.actor,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.finding,r.risk?'risky':'',r.stack_id||r.arn,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline].join(' ').toLowerCase()
     return terms.every(q=>text.includes(q))
   })
 }
