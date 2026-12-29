@@ -1687,7 +1687,7 @@ def test_lane_swap(host):
     assert not h.assumes
 
 
-def allows(statements, action, resource=ARN):
+def allows(statements, action, resource=ARN, *, called_via_last=None):
     for statement in statements:
         pattern = (
             statement["Resource"]
@@ -1701,7 +1701,13 @@ def allows(statements, action, resource=ARN):
         if fnmatchcase(resource, pattern) and any(
             fnmatchcase(action.lower(), item.lower()) for item in actions
         ):
-            assert statement["Effect"] == "Allow" and "Condition" not in statement
+            assert statement["Effect"] == "Allow"
+            if "Condition" in statement:
+                assert action == "secretsmanager:GetSecretValue"
+                service = "cloudformation.amazonaws.com"
+                assert statement["Condition"] == {"StringEquals": {"aws:CalledViaLast": service}}
+                if called_via_last != service:
+                    continue
             return True
     return False
 
@@ -1716,6 +1722,69 @@ def session_statements(session):
         statements.extend(managed["Statement"])
     assert statements, "unrestricted target session"
     return statements
+
+
+@pytest.mark.parametrize(
+    "granted,via,success",
+    [
+        (True, "cloudformation.amazonaws.com", True),
+        (False, "cloudformation.amazonaws.com", False),
+        (True, None, False),
+        (True, "lambda.amazonaws.com", False),
+    ],
+    ids=["forwarded", "missing-role-grant", "missing-context", "other-service"],
+)
+def test_signed_secret_drift(host, monkeypatch, granted, via, success):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    status = h.stack.describe_stack_drift_detection_status
+    secret = f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:demo-AbCdEf"
+    # Model the AWS::SecretsManager::Secret read handler without a stack service role.
+    reads = ("secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue")
+    role = reads if granted else reads[:1]
+
+    def check_reads(**kwargs):
+        page = status(**kwargs)
+        statements = session_statements(h.session)
+        for action in reads:
+            if action not in role or not allows(statements, action, secret, called_via_last=via):
+                page.update(DetectionStatus="DETECTION_FAILED", DetectionStatusReason="private-detail")
+        return page
+
+    monkeypatch.setattr(h.stack, "describe_stack_drift_detection_status", check_reads)
+    h.runner_exit = 0 if success else 1
+    run = h.run("cf drift " + FOLDER, "succeeded" if success else "failed")
+    assert h.assumes == [h.settings["roles"]["preview"]]
+    if success:
+        assert run["drift_detected"] is True
+    else:
+        assert "drift_detected" not in run and "Drift detection incomplete" in h.comments[-1]
+    assert "private-detail" not in str((h.result, h.comments, run, h.row))
+    assert h.stack.called is None and "owner" not in h.db.get("stack#" + h.target["identity"])
+
+
+def test_drift_session_secret_scope():
+    job = {"action": "drift", "account": "111122223333", "region": "ap-northeast-1"}
+    session = transport.preview_session(job)
+    assert len(session["Policy"]) + sum(len(item["arn"]) for item in session["PolicyArns"]) <= 2048
+    statements = session_statements(session)
+    secret = "arn:aws:secretsmanager:ap-northeast-1:111122223333:secret:demo-AbCdEf"
+    read = "secretsmanager:GetSecretValue"
+    via = "cloudformation.amazonaws.com"
+    assert allows(statements, read, secret, called_via_last=via)
+    assert not allows(statements, read, secret)
+    for other in (
+        secret.replace("ap-northeast-1", REGION),
+        secret.replace("111122223333", ACCOUNT),
+        secret.replace(":secret:", ":other:"),
+    ):
+        assert not allows(statements, read, other, called_via_last=via)
+    for action in ("PutSecretValue", "UpdateSecret", "DeleteSecret"):
+        assert not allows(statements, "secretsmanager:" + action, secret, called_via_last=via)
+    key = "arn:aws:kms:ap-northeast-1:111122223333:key/example"
+    assert not allows(statements, "kms:Decrypt", key, called_via_last=via)
+    assert not allows(statements, "kms:Decrypt", key)
 
 
 @pytest.mark.parametrize(
@@ -1786,6 +1855,9 @@ def test_read_session_intersects_target_roles(host, monkeypatch):
 
     preview, execute = role("Preview"), role("Execute")
     parameter = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/{NAME}-value"
+    secret = f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:demo-AbCdEf"
+    via = "cloudformation.amazonaws.com"
+    assert not allows(preview, "secretsmanager:GetSecretValue", secret, called_via_last=via)
     writes = [
         ("cloudformation:ExecuteChangeSet", ARN),
         ("cloudformation:DeleteStack", ARN),
@@ -1823,6 +1895,9 @@ def test_read_session_intersects_target_roles(host, monkeypatch):
         statements = session_statements(h.session)
         transform = f"arn:aws:cloudformation:{REGION}:aws:transform/Include"
         assert allows(statements, "cloudformation:CreateChangeSet", transform) is (verb == "plan")
+        assert allows(statements, "secretsmanager:GetSecretValue", secret, called_via_last=via) is (
+            verb == "drift"
+        )
         for action, resource in writes + [
             ("cloudformation:UpdateStack", ARN),
             ("lambda:InvokeFunction", f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:macro"),

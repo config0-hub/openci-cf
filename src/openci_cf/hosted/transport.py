@@ -36,7 +36,17 @@ def preview_session(job):
     limits = {}
     if action in ("plan", "drift"):
         limits["PolicyArns"] = [{"arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}]
-    if action != "drift":
+    if action == "drift":
+        # Allow the secret read handler through CloudFormation, never a direct runner read.
+        statements = [
+            {
+                "Effect": "Allow",
+                "Action": "secretsmanager:GetSecretValue",
+                "Resource": f"arn:aws:secretsmanager:{job['region']}:{job['account']}:secret:*",
+                "Condition": {"StringEquals": {"aws:CalledViaLast": "cloudformation.amazonaws.com"}},
+            }
+        ]
+    else:
         actions = {
             "plan": ["cloudformation:CreateChangeSet"],
             "report": ["cloudformation:DescribeStacks"],
@@ -47,15 +57,10 @@ def preview_session(job):
         if action == "plan":
             # CreateChangeSet also checks each AWS-managed transform used by the template.
             resources.append(f"{regional}:aws:transform/*")
-        limits["Policy"] = json.dumps(
-            {
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Effect": "Allow", "Action": actions, "Resource": resource}
-                    for resource in resources
-                ],
-            }
-        )
+        statements = [
+            {"Effect": "Allow", "Action": actions, "Resource": resource} for resource in resources
+        ]
+    limits["Policy"] = json.dumps({"Version": "2012-10-17", "Statement": statements})
     return limits
 
 

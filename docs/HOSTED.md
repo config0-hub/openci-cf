@@ -109,8 +109,17 @@ before deployment. Use a dedicated test account first.
    A swapped role may lack required permissions. There is no unrestricted retry.
    Check the current managed policy, target grants and resource policies for
    your template. Keep the role narrow because reads can expose sensitive data.
-   The session does not limit a separate CloudFormation service role.
    The controller manages registry locks with its own credentials.
+
+   For `AWS::SecretsManager::Secret` drift without a stack service role, the
+   preview role must allow the required reads on the secret. Drift alone adds
+   `secretsmanager:GetSecretValue` to the session for secrets in the target
+   account and Region when [`aws:CalledViaLast`](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html#condition-keys-calledvialast)
+   equals `cloudformation.amazonaws.com`. Direct calls and missing or different
+   forwarding context do not qualify. If the read is required without that
+   context, drift can fail. A customer managed key also requires `kms:Decrypt`,
+   which the session does not add. A separate CloudFormation service role uses
+   its own permissions outside these session limits.
 
    Hosted plans do not support custom Lambda macros. CloudFormation checks
    [the caller's permission to invoke the function](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/template-macros-overview.html).
