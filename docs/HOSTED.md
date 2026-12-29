@@ -304,8 +304,14 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   first-attempt client rejections also release it. A singular `error`,
   malformed acknowledgment, timeout or ambiguous duplicate execution keeps
   the lock until reconciliation.
-* CloudFormation can continue an update or deletion after the worker loses
-  access to stack events or status. A failed observation, a CodeBuild fallback
+* After preflight, the worker treats a change as possible as soon as it calls
+  `ExecuteChangeSet` or `DeleteStack`. CloudFormation can accept the request
+  even if the worker never receives the reply. A definite refusal on the first
+  attempt releases the lock. A refusal after an SDK retry or with unknown
+  retry history cannot rule out earlier acceptance. Older workers could label
+  a lost reply `CloudFormation check failed`. Reconcile these runs too.
+* CloudFormation can continue creating, updating or deleting a stack after the
+  worker loses access to stack events or status. A failed observation, a CodeBuild fallback
   without worker evidence, a killed command or a worker deadline can leave
   apply or destroy in `infrastructure_error` with the owner lock held.
   A failed preflight or an observed terminal failure such as `DELETE_FAILED`

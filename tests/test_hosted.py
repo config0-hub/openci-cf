@@ -18,10 +18,15 @@ from decimal import Decimal
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs
 
 import boto3
 import pytest
+from botocore import UNSIGNED
+from botocore.awsrequest import AWSResponse
+from botocore.config import Config
 from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.session import get_session
 from conftest import ACCOUNT, ARN, CHANGE, DATA, NAME, REGION
 from moto import mock_aws
 
@@ -1189,6 +1194,61 @@ def test_mutation_read_failure_ownership(host, monkeypatch, action, failure):
         assert "Target busy" in h.comments[-1] and len(h.requests) == 2
     else:
         assert "owner" not in target and "Do not resubmit" not in h.comments[-1]
+
+
+@pytest.mark.parametrize("operation", ["CREATE", "UPDATE", "DELETE"])
+@pytest.mark.parametrize("reply, attempts", [("dropped", 3), ("retry_denied", 2), ("denied", 1)])
+def test_mutation_sdk_reply_ownership(host, monkeypatch, operation, reply, attempts):
+    h = host
+    if operation != "CREATE":
+        h.target["stack_id"] = ARN
+        h.stack.status = "CREATE_COMPLETE"
+    delete = operation == "DELETE"
+    verb = "destroy" if delete else "apply"
+    h.run(("cf plan --destroy " if delete else "cf plan ") + FOLDER)
+    h.run(f"cf {verb} {FOLDER}")
+    token = h.token()
+    client = get_session().create_client(
+        "cloudformation",
+        region_name=REGION,
+        endpoint_url="https://example.invalid",
+        config=Config(signature_version=UNSIGNED, retries={"total_max_attempts": 3, "mode": "standard"}),
+    )
+    tokens = []
+
+    def send(request, **kwargs):
+        fields = parse_qs(request.body.decode() if isinstance(request.body, bytes) else request.body)
+        assert fields["StackName"] == [ARN]
+        assert fields["Action"] == ["DeleteStack" if delete else "ExecuteChangeSet"]
+        if not delete:
+            assert fields["ChangeSetName"] == [CHANGE]
+        tokens.append(fields["ClientRequestToken"][0])
+        if reply == "denied" or (reply == "retry_denied" and len(tokens) > 1):
+            body = b"<ErrorResponse><Error><Code>AccessDenied</Code><Message>private</Message></Error></ErrorResponse>"
+            return AWSResponse(request.url, 403, {}, SimpleNamespace(stream=lambda: [body]))
+        h.stack.status = operation + "_IN_PROGRESS"
+        raise ReadTimeoutError(endpoint_url=request.url)
+
+    monkeypatch.setattr(client._endpoint.http_session, "send", send)
+    method = "delete_stack" if delete else "execute_change_set"
+    monkeypatch.setattr(h.stack, method, getattr(client, method))
+    h.runner_exit = 1
+    uncertain = reply != "denied"
+    run = h.run(f"cf {verb} confirm {token}", "infrastructure_error" if uncertain else "failed")
+    assert len(tokens) == attempts and len(set(tokens)) == 1
+    assert h.db.get("intent#" + token)["consumer"] == run["run_id"]
+    target = h.db.get("stack#" + h.target["identity"])
+    assert target["arn"] == ARN and "mutation_run_id" not in target
+    assert ("Do not resubmit" in h.comments[-1]) is uncertain
+    assert "private" not in str((h.row, h.comments))
+    if uncertain:
+        assert target["owner"] == run["run_id"]
+        if operation == "CREATE":
+            assert target["install_unconfirmed"] and h.row["stack_id"] == ARN
+        h.run("cf plan --destroy " + FOLDER, "failed")
+        assert "Target busy" in h.comments[-1] and len(h.requests) == 2
+    else:
+        assert "owner" not in target
 
 
 def test_long_failure_class_and_object_limit(host):

@@ -46,8 +46,10 @@ Lambda retries, and leaves an ambiguous acknowledgement in `submitting`.
 `collect` performs one S3 read, with no new submission. A missing result
 returns a nonzero exit and leaves the run pending. Recheck the same ID when the
 marker arrives. A verified preflight or terminal failure closes the run as failed.
-An interrupted status check, engine timeout or CodeBuild fallback with no
-worker result leaves the submission pending. Even a stopped or failed build
+An uncertain CloudFormation submission, interrupted status check, engine
+timeout or CodeBuild fallback without worker evidence leaves the submission
+pending. Older workers could report a lost reply as `CloudFormation check failed`.
+Treat that diagnostic as uncertain. Even a stopped or failed build
 can leave CloudFormation running. Repeating `collect` on that fallback cannot
 resolve the stack outcome. Follow the [journal recovery steps](../README.md#multiple-folders-and-recovery).
 Upgrade hosted and standalone readers before upgrading a shared engine.

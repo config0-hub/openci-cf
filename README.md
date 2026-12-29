@@ -155,7 +155,9 @@ successful runs available. Destroy waits for an in-progress deletion and only
 clears the local ARN after proof of absence or completion. Remove any obsolete
 explicit ARN from the config before a new CREATE.
 
-A hard stop or a failed status read after submission can leave a busy run.
+A hard stop, lost reply to `ExecuteChangeSet` or `DeleteStack`, or failed
+status read can leave a busy run. Even a refusal on an SDK retry cannot
+rule out acceptance of the first request.
 Do not resubmit. Use `openci-cf show RUN_ID` to check the recorded ARN,
 account, Region and operation. For remote work, try `openci-cf collect RUN_ID`
 and check the engine execution. A build can finish without a worker result

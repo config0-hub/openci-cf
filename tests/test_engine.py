@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from botocore.exceptions import ClientError, ConnectionClosedError, ParamValidationError
 from botocore.stub import ANY
 from conftest import (
     ACCOUNT,
@@ -472,6 +473,7 @@ def test_remote_precommand_failure_releases_target(aws, monkeypatch):
     [
         ("DescribeStacks: AccessDenied", "submitted"),
         ("ReadTimeoutError", "submitted"),
+        ("CloudFormation check failed", "submitted"),
         ("DELETE_FAILED", "failed"),
         ("Destroy inventory changed", "failed"),
     ],
@@ -495,12 +497,15 @@ def test_legacy_worker_failure_evidence(aws, monkeypatch, diagnostic, expected):
 
 
 @pytest.mark.parametrize("remote", [False, True])
-@pytest.mark.parametrize("verb", ["apply", "destroy"])
-def test_observation_after_acceptance_keeps_journal_busy(aws, monkeypatch, capsys, verb, remote):
-    aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN)))
-    applying = verb == "apply"
+@pytest.mark.parametrize("operation", ["CREATE", "UPDATE", "DELETE"])
+@pytest.mark.parametrize("failure", ["lost_reply", "observation", "refused", "retry_refused"])
+def test_mutation_journal_ownership(aws, monkeypatch, capsys, operation, remote, failure):
+    if operation != "CREATE":
+        aws.config.write_text(json.dumps(dict(DATA, cloudformation_stack_id=ARN)))
+    applying = operation != "DELETE"
+    verb = "apply" if applying else "destroy"
     if applying:
-        preview(aws, "UPDATE")
+        preview(aws, operation)
         plan = aws.run("plan", aws.config)
     else:
         aws.caller()
@@ -518,29 +523,95 @@ def test_observation_after_acceptance_keeps_journal_busy(aws, monkeypatch, capsy
         aws.fn.add_response("invoke", {"StatusCode": 200, "Payload": io.BytesIO(ack)})
         aws.run(verb, "confirm", token, "--engine")
     aws.caller()
-    describe(aws)
+    describe(aws, "REVIEW_IN_PROGRESS" if operation == "CREATE" else "UPDATE_COMPLETE")
     if applying:
         review(aws)
-        aws.cf.add_response("execute_change_set", {})
+        request = "execute_change_set"
         observe = "describe_stack_events"
     else:
         aws.cf.add_response("list_stack_resources", {"StackResourceSummaries": []})
-        aws.cf.add_response("delete_stack", {})
+        request = "delete_stack"
         observe = "describe_stacks"
-    aws.cf.add_client_error(observe, "AccessDenied", "private", expected_params={"StackName": ARN})
+    if failure in ("refused", "retry_refused"):
+        aws.cf.add_client_error(
+            request,
+            "ValidationError",
+            "private",
+            response_meta={"RetryAttempts": int(failure == "retry_refused")},
+        )
+    else:
+        aws.cf.add_response(request, {})
+        if failure == "lost_reply":
+            client = aws.clients["cloudformation"]
+            submit = getattr(client, request)
+
+            def drop(**kwargs):
+                submit(**kwargs)
+                raise ConnectionClosedError(endpoint_url="https://private.invalid")
+
+            monkeypatch.setattr(client, request, drop)
+        else:
+            aws.cf.add_client_error(
+                observe, "AccessDenied", "private", expected_params={"StackName": ARN}
+            )
     if remote:
         monkeypatch.chdir(aws.db.parent)
         Path("approved.json").write_text(json.dumps(plan["plan"]))
-        values = dict(env("create" if applying else "destroy"), CFN_STACK_ID=ARN, EXECUTION_ID=trigger)
+        values = dict(env("create" if applying else "destroy"), EXECUTION_ID=trigger)
+        if operation != "CREATE":
+            values["CFN_STACK_ID"] = ARN
         assert cf.worker(values, approved=True) == 1
         raw = envelope(capsys.readouterr().out, False, trigger)["execution_result"]
         aws.s3.add_response("get_object", {"Body": io.BytesIO(json.dumps(raw).encode())})
         error = aws.run("collect", trigger, ok=False)["error"]
     else:
         error = aws.run(verb, "confirm", token, ok=False)["error"]
-    assert aws.run("show", trigger)["state"] == ("submitted" if remote else "executing")
+    recorded = aws.run("show", trigger)
+    assert recorded["stack_id"] == ARN
+    if failure == "refused":
+        assert recorded["state"] == "failed" and "Do not resubmit" not in error
+        return
+    assert recorded["state"] == ("submitted" if remote else "executing")
     assert "Do not resubmit" in error and "operator" in error
     assert "Target busy" in aws.run("plan", "--destroy", aws.config, ok=False)["error"]
+
+
+@pytest.mark.parametrize(
+    "code, status, retries, uncertain",
+    [
+        ("AccessDenied", 403, None, True),
+        ("AccessDenied", 503, 0, True),
+        ("TokenAlreadyExistsException", 400, 0, True),
+        ("RequestTimeout", 400, 0, True),
+        ("Throttling", 400, 0, False),
+    ],
+)
+def test_mutation_requires_definite_refusal(code, status, retries, uncertain):
+    stack = cf.Stack(ACCOUNT, REGION, NAME, ARN, time.time() + 60, "test", "DELETE")
+    stack.client = Mock()
+    metadata = {"HTTPStatusCode": status}
+    if retries is not None:
+        metadata["RetryAttempts"] = retries
+    stack.client.delete_stack.side_effect = ClientError(
+        {"Error": {"Code": code}, "ResponseMetadata": metadata}, "DeleteStack"
+    )
+    with pytest.raises(ClientError):
+        stack.delete("CREATE_COMPLETE")
+    assert stack.mutation_pending is uncertain
+
+
+def test_mutation_local_checks_do_not_lock():
+    stack = cf.Stack(ACCOUNT, REGION, NAME, ARN, 0, "test", "DELETE")
+    stack.client = Mock()
+    with pytest.raises(cf.Failure, match="deadline"):
+        stack.delete("CREATE_COMPLETE")
+    stack.client.delete_stack.assert_not_called()
+    assert not stack.mutation_pending
+    stack.deadline = time.time() + 60
+    stack.client.delete_stack.side_effect = ParamValidationError(report="invalid argument")
+    with pytest.raises(ParamValidationError):
+        stack.delete("CREATE_COMPLETE")
+    assert not stack.mutation_pending
 
 
 def test_config0_three_steps_require_real_create_arn():

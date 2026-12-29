@@ -10,15 +10,16 @@ import time
 import uuid
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
 PREVIEW = "CONFIG0_CLOUDFORMATION_PREVIEW="
 RESULT = "CONFIG0_CLOUDFORMATION_RESULT="
 STABLE = {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"}
 DELETED = {"DELETE_COMPLETE", "NOT_FOUND"}
-# Only these worker diagnostics establish a rejected check or terminal failure.
+# Older workers also emitted "CloudFormation check failed" on lost replies.
+SETTLED_CHECK = "CloudFormation check failed with no pending mutation"
 SETTLED_ERRORS = {
-    "CloudFormation check failed",
+    SETTLED_CHECK,
     "Destroy inventory changed",
     "Create no longer pending review",
     "Stack changed",
@@ -73,7 +74,37 @@ def mutation_error(stack, exc):
         if reason == "CloudFormation deadline reached":
             return reason
         return "CloudFormation operation failed"
-    return reason if reason in SETTLED_ERRORS else "CloudFormation check failed"
+    return reason if reason in SETTLED_ERRORS else SETTLED_CHECK
+
+
+def definite_refusal(exc):
+    # A later refusal says nothing about the first attempt. Duplicate tokens,
+    # timeouts and unknown errors cannot establish rejection even on a 4xx.
+    metadata = exc.response.get("ResponseMetadata", {})
+    return (
+        exc.operation_name in ("ExecuteChangeSet", "DeleteStack")
+        and metadata.get("RetryAttempts") == 0
+        and 400 <= metadata.get("HTTPStatusCode", 0) < 500
+        and exc.response.get("Error", {}).get("Code")
+        in {
+            "AccessDenied",
+            "AccessDeniedException",
+            "UnauthorizedOperation",
+            "InvalidClientTokenId",
+            "ExpiredToken",
+            "ExpiredTokenException",
+            "SignatureDoesNotMatch",
+            "Throttling",
+            "ThrottlingException",
+            "RequestLimitExceeded",
+            "TooManyRequestsException",
+            "ValidationError",
+            "ValidationException",
+            "ChangeSetNotFound",
+            "InvalidChangeSetStatus",
+            "InsufficientCapabilitiesException",
+        }
+    )
 
 
 def validate_identity(account, region, name, arn=None):
@@ -174,6 +205,20 @@ class Stack:
     def call(self, method, **kwargs):
         self.check()
         return getattr(self.client, method)(**kwargs)
+
+    def _submit_mutation(self, request, **kwargs):
+        self.check()
+        # The SDK can lose a response after CloudFormation accepts the call.
+        self.mutation_pending = True
+        try:
+            request(StackName=self.arn, ClientRequestToken=self.token, **kwargs)
+        except ParamValidationError:
+            self.mutation_pending = False
+            raise
+        except ClientError as exc:
+            if definite_refusal(exc):
+                self.mutation_pending = False
+            raise
 
     def pages(self, method, key, **args):
         seen = set()
@@ -324,13 +369,7 @@ class Stack:
         if plan["no_change"]:
             self.result["no_change"] = True
         else:
-            self.call(
-                "execute_change_set",
-                ChangeSetName=plan["change_set_id"],
-                StackName=self.arn,
-                ClientRequestToken=self.token,
-            )
-            self.mutation_pending = True
+            self._submit_mutation(self.client.execute_change_set, ChangeSetName=plan["change_set_id"])
             while True:
                 self.wait()
                 events = self.pages("describe_stack_events", "StackEvents", StackName=self.arn)
@@ -363,9 +402,10 @@ class Stack:
         )
 
     def delete(self, status):
-        if status not in DELETED | {"DELETE_IN_PROGRESS"}:
-            self.call("delete_stack", StackName=self.arn, ClientRequestToken=self.token)
-        self.mutation_pending = status not in DELETED
+        if status == "DELETE_IN_PROGRESS":
+            self.mutation_pending = True
+        elif status not in DELETED:
+            self._submit_mutation(self.client.delete_stack)
         while self.mutation_pending:
             self.wait()
             status = self.describe()["StackStatus"]
