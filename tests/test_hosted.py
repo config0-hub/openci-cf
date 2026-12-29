@@ -502,12 +502,26 @@ def test_invalid_command_replies_once(host, command):
     assert not host.outer
 
 
-@pytest.mark.parametrize("outcome", ["success", "rejected", "uncertain"])
+def assert_undispatched(reply):
+    assert "not dispatched" in reply and "Correct the cause" in reply
+    assert not any(
+        s in reply for s in ("private", "Do not resubmit", "unresolved", "lock", "still be running")
+    )
+
+
+@pytest.mark.parametrize("outcome", ["success", "rejected", "uncertain", "invalid_config"])
 def test_oversized_review_fails_with_short_reply(host, monkeypatch, outcome):
     h = host
     describe = h.stack.describe_change_set
     if outcome != "success":
         h.settings["targets"]["other"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/other")
+    if outcome == "invalid_config":
+        read = github.GitHub.file
+
+        def malformed(git, sha, name):
+            return "bad: [private" if name.startswith("other/") else read(git, sha, name)
+
+        monkeypatch.setattr(github.GitHub, "file", malformed)
 
     def large(**kwargs):
         h.invalid_ack = outcome == "uncertain"
@@ -537,12 +551,16 @@ def test_oversized_review_fails_with_short_reply(host, monkeypatch, outcome):
         assert h.db.get("stack#" + row["identity"])["owner"] == run["run_id"]
         assert "Split" not in h.comments[-1]
         assert all(s in h.comments[-1] for s in ("other", "operator", "lock", "Do not resubmit"))
-    elif outcome == "rejected":
+    elif outcome in ("rejected", "invalid_config"):
         row = h.db.get(run["pk"], folder_key("other"))
-        assert row["status"] == "infrastructure_error" and row["dispatch_possible"] is False
-        assert "owner" not in h.db.get("stack#" + row["identity"])
-        assert "other" in h.comments[-1] and "Submission rejected" in h.comments[-1]
-        assert not any(s in h.comments[-1] for s in ("private", "Do not resubmit", "unresolved", "lock"))
+        assert row["status"] == "infrastructure_error"
+        if outcome == "rejected":
+            assert row["dispatch_possible"] is False and "Submission rejected" in h.comments[-1]
+        else:
+            assert "execution_id" not in row and len(h.requests) == 1
+        assert "owner" not in h.db.get("stack#" + h.settings["targets"]["other"]["identity"])
+        assert "other" in h.comments[-1]
+        assert_undispatched(h.comments[-1])
     else:
         assert "Split" in h.comments[-1]
     h.run("cf apply " + FOLDER, "failed")
@@ -702,6 +720,72 @@ def test_gate_names_folder_and_controls(host):
     h.run("cf plan " + FOLDER)
     h.run("cf apply " + FOLDER, "failed")
     assert FOLDER in h.comments[-1] and "apply.allow" in h.comments[-1]
+
+
+@pytest.mark.parametrize(
+    "command,fault",
+    [
+        ("cf plan " + FOLDER, "yaml"),
+        ("cf drift " + FOLDER, "missing"),
+        ("cf report " + FOLDER, "timeout"),
+        ("cf plan pipeline demo", "yaml"),
+        ("cf apply " + FOLDER, "missing"),
+    ],
+)
+def test_failure_reading_inputs_before_dispatch(host, monkeypatch, command, fault):
+    h = host
+    if command.startswith("cf apply"):
+        h.run("cf plan " + FOLDER)
+    requests = len(h.requests)
+
+    def broken_file(*args):
+        if fault == "timeout":
+            raise TimeoutError("private")
+        return "bad: [private"
+
+    with monkeypatch.context() as patch:
+        if fault == "missing":
+            patch.delitem(h.data, "aws_account_id")
+        else:
+            patch.setattr(github.GitHub, "file", broken_file)
+        run = h.run(command, "infrastructure_error")
+    assert len(h.requests) == requests
+    assert "owner" not in (h.db.get("stack#" + h.target["identity"]) or {})
+    assert "drift_detected" not in run and "private" not in str([run, h.row])
+    assert_undispatched(h.comments[-1])
+    h.run("cf plan " + FOLDER)
+
+
+@pytest.mark.parametrize("phase", ["submit", "finish", "abort"])
+def test_confirmation_stops_after_prepare_before_dispatch(host, phase):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    token = h.token()
+    h.run_id = h.accept(h.hook("cf apply confirm " + token))["run_id"]
+    h.now += h.step("prepare")["wait"]
+    if phase == "submit":
+        del h.data["aws_account_id"]
+        assert not h.step("submit", folder=FOLDER)["pending"]
+    h.step("abort" if phase == "abort" else "finish")
+    assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    assert h.db.get("intent#" + token)["consumer"] == h.run_id
+    assert len(h.requests) == 1 and h.stack.called is None
+    assert "owner" not in h.db.get("stack#" + h.target["identity"])
+    assert_undispatched(h.comments[-1])
+
+
+def test_legacy_execution_id_preserves_uncertainty(host):
+    h = host
+    h.run_id = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    h.step("prepare")
+    assert h.step("submit", folder=FOLDER)["pending"]
+    row = h.db.get("run#" + h.run_id, folder_key(FOLDER))
+    del row["dispatch_possible"]
+    h.db.put(row)
+    h.step("finish")
+    assert "Do not resubmit" in h.comments[-1] and "not dispatched" not in h.comments[-1]
+    assert h.db.get("stack#" + h.target["identity"])["owner"] == h.run_id
 
 
 def test_pr_abort_and_busy_preserve_uncertain_owner(host):

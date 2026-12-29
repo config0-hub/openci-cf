@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
 COMMENT_ERRORS = (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError)
 RECONCILE = " Have an operator check the original run, engine, stack and lock owner. Do not resubmit."
+INTERRUPTED_EARLY = "Workflow interrupted before dispatch"
 
 
 def verify(git, run):
@@ -229,10 +230,15 @@ def poll(db, run, folder):
     return {"pending": False}
 
 
+def dispatch_possible(row):
+    # Older jobs have only an execution ID. Resolution can fail before either field exists.
+    return row.get("dispatch_possible", bool(row.get("execution_id")))
+
+
 def recovery(run, row):
     reason = row.get("reason", "")
     folder = row["folder"]
-    if row["status"] == "infrastructure_error" and row.get("dispatch_possible") is False:
+    if row["status"] == "infrastructure_error" and not dispatch_possible(row):
         return " · Job not dispatched."
     if reason == "Pending CREATE inputs changed":
         return (
@@ -284,9 +290,13 @@ def summary(run, rows, *, compact=False):
             text += "\n\n" + run["reason"] + "."
         reasons = {item.get("reason") for item in [run, *rows]}
         if errors:
-            if any(row.get("dispatch_possible") is not False for row in errors):
+            if any(dispatch_possible(row) for row in errors):
                 return text + "\n\nDispatch may be unresolved." + RECONCILE
             return text + "\n\nCorrect the cause before a new request."
+        if run["status"] == "infrastructure_error" and (
+            run.get("failure_stage") == "prepare" or INTERRUPTED_EARLY in reasons
+        ):
+            return text + "\n\nJob not dispatched. Correct the cause before a new request."
         if run["status"] == "infrastructure_error" or reasons & {"Target busy", "Token already used"}:
             return text + RECONCILE
         if "Head moved" in reasons and "confirm" in run and not run.get("selection"):
@@ -327,7 +337,7 @@ def summary(run, rows, *, compact=False):
     return text
 
 
-def finish(db, git, run, failure=None):
+def finish(db, git, run, failure=None, *, interrupted=False):
     if run["status"] in TERMINAL:
         return release(db, run)
     rows = []
@@ -338,6 +348,13 @@ def finish(db, git, run, failure=None):
             row.update(status="infrastructure_error")
             db.put(row)
         rows.append(row)
+    if interrupted:
+        failure = "infrastructure_error"
+        run["reason"] = (
+            "Workflow interrupted. An engine job may still be running"
+            if any(dispatch_possible(row) for row in rows)
+            else INTERRUPTED_EARLY
+        )
     statuses = {r["status"] for r in rows}
     run["status"] = failure or next(
         (s for s in ("infrastructure_error", "failed") if s in statuses), "succeeded"
@@ -373,8 +390,7 @@ def finish(db, git, run, failure=None):
 
 def abort(db, run, notify):
     # Fence late submissions before any external call. EventBridge has registry access only.
-    run["reason"] = "Workflow interrupted. An engine job may still be running"
-    result = finish(db, None, run, "infrastructure_error")
+    result = finish(db, None, run, interrupted=True)
     if notify and run["ingress_source"] == "github":
         try:
             git = GitHub(registration())
@@ -396,11 +412,7 @@ def release(db, run):
         if not target or target.get("owner") != run["run_id"]:
             continue
         row = db.get(run["pk"], folder_key(name))
-        if (
-            row
-            and row.get("dispatch_possible", bool(row.get("execution_id")))
-            and row["status"] not in ("succeeded", "failed")
-        ):
+        if row and dispatch_possible(row) and row["status"] not in ("succeeded", "failed"):
             continue
         del target["owner"]
         db.put(target)
