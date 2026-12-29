@@ -179,6 +179,7 @@ function result(r){
   if(r.drift)return status(r.finding)
   if(r.failed)return '<span class="bad">Failed</span>'
   if(r.running)return '<span class="muted">In progress</span>'
+  if(r.action==='report'&&r.overallFailure)return `<span>${esc(r.stack_status||'No evidence')} <small class="bad">${r.overallFailure}</small></span>`
   if(r.request_only)return 'Request only'
   if(r.resources)return `${r.resources.length} listed`
   if(r.no_change===true)return 'No changes'

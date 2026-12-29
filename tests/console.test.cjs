@@ -54,3 +54,30 @@ test('an accepted pipeline link opens all prepared folders without picking one',
   assert.deepEqual(Array.from(overview.folders,r=>r.short),['abc.1','abc.2'])
   assert.equal(context.detailFor(prepared,'abc.2'),prepared[1])
 })
+
+test('local execution needs attention only after an uncertain error',()=>{
+  const active={...run,status:'executing',operation:'CREATE',changes:[{Action:'Add'}]}
+  const [busy,pending]=context.records({source:'SQLite',at:2,runs:[
+    active,{...active,reconciliation:'Do not resubmit. Reconcile stack events and status.'}
+  ]})
+  assert.ok(busy.running&&!busy.attention)
+  assert.equal(pending.execution,'Unresolved')
+  assert.ok(pending.attention&&!pending.running)
+  assert.match(context.result(pending),/Do not resubmit/)
+  assert.match(context.evidence(pending),/Reconcile stack events/)
+})
+
+test('partial report distinguishes stack evidence, folder outcomes and overall failure',()=>{
+  const report={action:'report',status:'failed'}
+  const [good,failed,missing]=rows(
+    {...report,folder:'a',folder_key:'.1',folder_status:'succeeded',stack_status:'CREATE_COMPLETE'},
+    {...report,folder:'b',folder_key:'.2',folder_status:'failed'},
+    {...report,folder:'c',folder_key:'.3'})
+  assert.equal(good.execution,'Completed')
+  assert.match(context.result(good),/CREATE_COMPLETE.*Overall run failed/)
+  assert.match(context.evidence(good),/Report · Completed/)
+  assert.equal(good.overallFailure,'Overall run failed.')
+  assert.equal(failed.execution,'Failed')
+  assert.equal(missing.execution,'Unknown')
+  assert.equal(context.detailFor([good,failed,missing],'abc').execution,'Failed')
+})

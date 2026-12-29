@@ -13,6 +13,7 @@ from time import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from .engine import reconcile
 from .hosted.registry import folder_key
 from .hosted.workflow import RECONCILE, dispatch_possible
 
@@ -67,7 +68,7 @@ def local_history(path):
             run = json.loads(raw)
             result = fields(run.get("result", {}), "status")
             metadata = fields(run, "created_at path")
-            yield dict(
+            row = dict(
                 evidence(run),
                 run_id=run_id,
                 status=state,
@@ -76,6 +77,9 @@ def local_history(path):
                 stack_status=result.get("status"),
                 action="plan_destroy" if run["operation"] == "DELETE" else "plan",
             )
+            if state in ("executing", "submitting") and run.get("error"):
+                row["reconciliation"] = reconcile(run)
+            yield row
 
 
 def index_keys(table, trigger):

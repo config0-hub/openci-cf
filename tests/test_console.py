@@ -5,7 +5,9 @@ import sqlite3
 from unittest.mock import patch
 
 import pytest
-from conftest import ACCOUNT, CHANGE, REGION, preview
+from botocore.exceptions import ClientError
+from conftest import ACCOUNT, ARN, CHANGE, REGION, describe, preview, review
+from test_engine import staged_delete
 from test_hosted import FOLDER
 
 from openci_cf.console import snapshot
@@ -160,3 +162,62 @@ def test_local_console(aws):
     assert row["status"] == "ready" and row["changes"][1]["Replacement"] == "True"
     assert approval["confirm"] not in json.dumps(data)
     assert (aws.db.read_bytes(), aws.db.stat().st_mtime_ns) == before
+
+
+def test_local_observation_failure(aws, monkeypatch):
+    preview(aws)
+    plan = aws.run("plan", aws.config)
+    token = aws.run("apply", plan["run_id"])["confirm"]
+    aws.caller()
+    describe(aws, "REVIEW_IN_PROGRESS")
+    review(aws)
+    aws.cf.add_response("execute_change_set", {})
+    aws.cf.add_client_error("describe_stack_events", "AccessDenied", expected_params={"StackName": ARN})
+    active = []
+    monkeypatch.setattr("time.sleep", lambda _: active.extend(snapshot(None, None, aws.db)[1]["runs"]))
+    error = aws.run("apply", "confirm", token, ok=False)["error"]
+    assert active[0]["status"] == "executing" and "reconciliation" not in active[0]
+    assert "Do not resubmit" in error
+    assert "AccessDenied" in aws.run("show", plan["run_id"])["error"]
+    (row,) = snapshot(None, None, aws.db)[1]["runs"]
+    assert row["status"] == "executing" and row["reconciliation"] == error
+    assert "AccessDenied" not in str(row) and "error" not in row
+    aws.run("abandon", plan["run_id"])
+    (closed,) = snapshot(None, None, aws.db)[1]["runs"]
+    assert closed["status"] == "abandoned" and "reconciliation" not in closed
+
+
+@pytest.mark.parametrize(
+    "ack, status",
+    [
+        (None, "submitted"),
+        ({"status": "error", "error": "lost"}, "submitting"),
+        ({"status": "error", "errors": ["refused"]}, "failed"),
+    ],
+)
+def test_local_engine_submission(aws, monkeypatch, ack, status):
+    staged_delete(aws, monkeypatch, ack)
+    (row,) = snapshot(None, None, aws.db)[1]["runs"]
+    assert row["status"] == status
+    assert ("Do not resubmit" in row.get("reconciliation", "")) == (status == "submitting")
+
+
+def test_partial_report(host, monkeypatch):
+    host.settings["targets"]["other"] = dict(
+        host.target, identity=f"{ACCOUNT}/{REGION}/other", stack_id=host.second.arn
+    )
+    host.target["stack_id"] = host.stack.arn
+    host.stack.status = host.second.status = "CREATE_COMPLETE"
+
+    def denied(**kwargs):
+        host.runner_exit = 1
+        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "private"}}, "DescribeStacks")
+
+    monkeypatch.setattr(host.second, "describe_stacks", denied)
+    run = host.run(f"cf report {FOLDER},other", "failed")
+    assert host.db.get(run["pk"], folder_key(FOLDER))["output_keys"] == ["URL"]
+    good, failed = snapshot("runs", "demo", None)[1]["runs"]
+    assert good["status"] == failed["status"] == "failed"
+    assert good["folder_status"] == "succeeded" and good["stack_status"] == "CREATE_COMPLETE"
+    assert failed["folder_status"] == "failed"
+    assert "sensitive-output" not in str(good) and "private" not in str(failed)

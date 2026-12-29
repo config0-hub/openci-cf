@@ -30,11 +30,12 @@ function records(data){
     const finding=drift?(r.drift_detected===true?'Drifted':r.drift_detected===false?'Clean':'Unknown'):''
     const runFailed=executionNames[r.status]==='Failed'
     const terminal=runFailed||r.status==='succeeded'
-    const state=drift&&r.folder
+    const inspection=drift||r.action==='report'
+    const state=inspection&&r.folder
       ? r.folder_status??(terminal?undefined:r.status)
       : executionNames[r.folder_status]==='Failed'?r.folder_status:r.status
     const execution=r.reconciliation?'Unresolved':Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
-    const overallFailure=drift&&runFailed&&execution!=='Failed'?'Overall run failed.':''
+    const overallFailure=inspection&&runFailed&&execution!=='Failed'?'Overall run failed.':''
     const failed=execution==='Failed',running=execution==='In progress'
     const totals=operationNames.map(name=>r.changes?.filter(c=>c.Action===name).length||0)
     const risk=['plan','plan_destroy'].includes(r.action)&&!!(r.resources||totals[2]||
