@@ -21,6 +21,7 @@ from .registry import Conflict, Registry, folder_key, registration
 logger = logging.getLogger(__name__)
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
 COMMENT_ERRORS = (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError)
+RECONCILE = " Have an operator check the original run, engine, stack and lock owner. Do not resubmit."
 
 
 def verify(git, run):
@@ -221,7 +222,7 @@ def recovery(run, row):
     if reason == "Pending CREATE inputs changed":
         return (
             " · REVIEW_IN_PROGRESS. Restore the original template, parameters and capabilities "
-            f"and run `{gates.plan_command(run)}` only to reopen that review. Applying would deploy "
+            f"and run `{gates.read_command(run)}` only to reopen that review. Applying would deploy "
             f"the original inputs. To keep the edit, ask an operator to check `cf report {folder}`, "
             "the ARN and change set before separately approved cleanup (docs/HOSTED.md)."
         )
@@ -260,8 +261,10 @@ def summary(run, rows):
         if run.get("reason"):
             text += "\n\n" + run["reason"] + "."
         reasons = {item.get("reason") for item in [run, *rows]}
-        if run["status"] == "infrastructure_error" or "Target busy" in reasons:
-            return text + " Check the run, engine, stack and lock owner. Do not resubmit."
+        if run["status"] == "infrastructure_error" or reasons & {"Target busy", "Token already used"}:
+            return text + RECONCILE
+        if "Head moved" in reasons and action not in gates.GRACE:
+            return text + f" Retry on the current head with `{gates.read_command(run)}`."
         if action in gates.GRACE and reasons & {
             "Head moved",
             "Missing plan",
@@ -270,10 +273,9 @@ def summary(run, rows):
             "Plan expired",
             "Plan superseded",
             "Replan after current checkpoints",
-            "Predecessor changed",
         }:
-            return text + f" Create a fresh PR plan with `{gates.plan_command(run)}`."
-        if reasons & {"Token expired", "Token already used", "Wrong token", "Intent superseded"}:
+            return text + f" Create a fresh PR plan with `{gates.read_command(run)}`."
+        if reasons & {"Token expired", "Wrong token", "Intent superseded"}:
             return text + " Check the current PR plan and request a new confirmation."
         return text
     if preview:
@@ -290,7 +292,7 @@ def summary(run, rows):
         text += f"\n\nCheckpoint {step}/{run['step_count']} complete."
         if step < run["step_count"]:
             text += (
-                f" Replan with `{gates.plan_command(run)}`, then review before "
+                f" Replan with `{gates.read_command(run)}`, then review before "
                 f"`cf {action} pipeline {pipeline} step {step + 1}`."
             )
     return text
@@ -330,7 +332,13 @@ def finish(db, git, run, failure=None):
             text = summary(run, rows)
             if len(text) >= COMMENT_LIMIT and run["action"] in gates.PREVIEW.values():
                 run.update(status="failed", notification_failed=True)
-                text = f"openci-cf {run['action']} failed · `{run['run_id']}`. Review too large. Split the request."
+                text = f"openci-cf {run['action']} failed · `{run['run_id']}`. Review too large."
+                errors = [f"`{r['folder']}`" for r in rows if r["status"] == "infrastructure_error"]
+                if errors:
+                    text += f" Infrastructure error for {', '.join(errors)}. Dispatch may be unresolved."
+                    text += RECONCILE
+                else:
+                    text += " Split the request."
             git.comment(run["notification_target"]["pr_number"], text)
         except COMMENT_ERRORS:
             run["notification_failed"] = True

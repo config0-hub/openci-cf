@@ -22,12 +22,14 @@ def binding(run):
     }
 
 
-def plan_command(run, intent=None):
+def read_command(run, intent=None):
     source = intent or run
     pipeline = source.get("checkpoint", {}).get("pipeline") or source.get("pipeline")
-    folders = source.get("selection") or source.get("folders") or ["FOLDER"]
+    folders = source.get("folders") or source.get("selection") or ["FOLDER"]
     scope = f"pipeline {pipeline}" if pipeline else ",".join(folders)
-    verb = "plan --destroy" if run["action"] == "destroy" else "plan"
+    verb = PREVIEW.get(run["action"], run["action"])
+    if verb == "plan_destroy":
+        verb = "plan --destroy"
     return f"cf {verb} {scope}"
 
 
@@ -39,7 +41,12 @@ def token_record(db, run):
         intent and all(intent[k] == v for k, v in expected.items()),
         "Wrong token",
     )
-    require(intent["commit_hash"] == head, f"Head moved. Replan with `{plan_command(run, intent)}`")
+    require(
+        intent["commit_hash"] == head,
+        "Token already used"
+        if intent.get("used") is True
+        else f"Head moved. Replan with `{read_command(run, intent)}`",
+    )
     issuer = db.get("run#" + intent["intent_run_id"])
     require(
         issuer["status"] == "succeeded" and issuer["intent_id"] == intent["intent_id"],
@@ -85,6 +92,10 @@ def predecessors(db, run, source, configs, targets, index):
         previous_id = target.get("mutation_run_id")
         previous = db.get("run#" + previous_id) if previous_id else None
         expected = {**run["checkpoint"], "step_index": position}
+        missing = (
+            f"No current checkpoint for `{name}`. Check prior results, then review and complete "
+            f"`cf {run['action']} pipeline {expected['pipeline']} step {position}` first"
+        )
         require(
             retained(previous)
             and previous["status"] == "succeeded"
@@ -93,10 +104,10 @@ def predecessors(db, run, source, configs, targets, index):
             and binding(previous) == binding(run)
             and previous["checkpoint"] == expected
             and previous["jobs"] == [name]
-            and previous["predecessors"] == prefix
-            and previous["updated_at"] < source["created_at"],
-            "Replan after current checkpoints",
+            and previous["predecessors"] == prefix,
+            missing,
         )
+        require(previous["updated_at"] < source["created_at"], "Replan after current checkpoints")
         row = db.get(previous["pk"], folder_key(name))
         require(
             retained(row)
@@ -107,7 +118,7 @@ def predecessors(db, run, source, configs, targets, index):
             and target.get("deleted") is (run["action"] == "destroy")
             and not target.get("install_unconfirmed")
             and "pending" not in target,
-            "Predecessor changed",
+            missing,
         )
         prefix.append(previous_id)
     return prefix

@@ -144,6 +144,10 @@ Look for the run ID in the acceptance comment before the engine wait. The
 confirmation acknowledgement identifies the folder and grace period after
 token consumption. It does not prove dispatch or success. If a reply is
 missing, check the registry by command comment ID before taking further action.
+If the head moved before a read, repeat the requested command on the new head.
+Keep `drift` or `report` for inspections. A plan can write a change set.
+If a confirmation token was already used, check the original run with an
+operator even if the head has changed. Do not resubmit an unresolved operation.
 
 Read commands accept comma-separated folders. For a pipeline, put a file named
 `.openci_cf/pipelines/demo.yaml` at the pinned commit, for example
@@ -169,7 +173,10 @@ successful confirmation and its exact ARN. The gate checks the terminal run
 and folder, input digest, checkpoint position and sequence of predecessor IDs.
 A replacement, opposite mutation, missing terminal success or expired history
 invalidates that checkpoint and its successors. After a fresh full plan you
-can restart at step 1 on the same head. Deployments upgrading from count-only
+can restart at step 1 on the same head. A plan alone cannot complete a missing
+checkpoint. Check the prior result and complete the indicated step first.
+If the checkpoint succeeded but the preview predates it, refresh the full
+pipeline plan before requesting the next step. Deployments upgrading from count-only
 checkpoints must replan and restart at step 1.
 Use separate plans when resources must exist before downstream previews can run.
 `cf drift pipeline demo` and `cf report pipeline demo` use the same folder list.
@@ -291,8 +298,10 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   Stack identities persist. Checkpoint credit requires retained run evidence.
 * The initial release uses polling, one attempt per folder and bounded reviews.
   Job JSON must be under 120,000 bytes and review JSON under 90,000 characters.
-  A combined PR review at or above 60,000 characters fails closed. Split large
-  requests. A missing PR result notification does not undo an executed change.
+  A combined PR review at or above 60,000 characters fails closed. If the
+  short reply flags an infrastructure error, reconcile the affected folders
+  and locks as above before splitting or retrying the request. A missing PR
+  result notification does not undo an executed change.
   Check `notification_failed` and registry status. There is no S3 callback,
   arbitrary artifact API, GitHub App installer, automatic discovery or live
   deployment verification in the offline suite.

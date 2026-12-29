@@ -502,11 +502,15 @@ def test_invalid_command_replies_once(host, command):
     assert not host.outer
 
 
-def test_oversized_review_fails_with_short_reply(host, monkeypatch):
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_oversized_review_fails_with_short_reply(host, monkeypatch, uncertain):
     h = host
     describe = h.stack.describe_change_set
+    if uncertain:
+        h.settings["targets"]["other"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/other")
 
     def large(**kwargs):
+        h.invalid_ack = uncertain  # Lose the acknowledgement for the next folder.
         page = describe(**kwargs)
         page["Changes"] = [
             {
@@ -522,9 +526,17 @@ def test_oversized_review_fails_with_short_reply(host, monkeypatch):
         return page
 
     monkeypatch.setattr(h.stack, "describe_change_set", large)
-    run = h.run("cf plan " + FOLDER, "failed")
+    run = h.run("cf plan " + FOLDER + (",other" if uncertain else ""), "failed")
     assert run["notification_failed"] and "Review too large" in h.comments[-1]
     assert "cf apply" not in h.comments[-1]
+    if uncertain:
+        row = h.db.get(run["pk"], folder_key("other"))
+        assert row["status"] == "infrastructure_error" and row["dispatch_possible"]
+        assert h.db.get("stack#" + row["identity"])["owner"] == run["run_id"]
+        assert "Split" not in h.comments[-1]
+        assert all(s in h.comments[-1] for s in ("other", "operator", "lock", "Do not resubmit"))
+    else:
+        assert "Split" in h.comments[-1]
     h.run("cf apply " + FOLDER, "failed")
 
 
@@ -581,6 +593,44 @@ def test_moved_head_on_pipeline_confirm(host):
     h.run("cf apply confirm " + token, "failed")
     assert "Head moved" in h.comments[-1] and "cf plan pipeline demo" in h.comments[-1]
     assert not h.db.get("intent#" + token)["used"]
+
+
+@pytest.mark.parametrize(
+    "command", ["cf drift pipeline demo", f"cf report {FOLDER},other", f"cf plan --destroy {FOLDER}"]
+)
+def test_moved_head_preserves_read_command(host, command):
+    h = host
+    h.run_id = h.accept(h.hook(command))["run_id"]
+    h.head = "b" * 40
+    assert not h.step("prepare")["folders"]
+    assert "Head moved" in h.comments[-1] and f"`{command}`" in h.comments[-1]
+    assert not h.requests
+    if not command.startswith("cf plan"):
+        assert "cf plan" not in h.comments[-1]
+
+
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_moved_head_reused_token_preserves_reconciliation(host, action):
+    h = host
+    h.target["stack_id"] = ARN
+    h.stack.status = "CREATE_COMPLETE"
+    h.run(("cf plan " if action == "apply" else "cf plan --destroy ") + FOLDER)
+    h.run(f"cf {action} {FOLDER}")
+    token = h.token()
+    confirm = f"cf {action} confirm {token}"
+    h.run_id = owner = h.accept(h.hook(confirm))["run_id"]
+    h.now += h.step("prepare")["wait"]
+    assert h.step("submit", folder=FOLDER)["pending"]
+    h.step("abort")
+    h.head = "b" * 40
+    other = "destroy" if action == "apply" else "apply"
+    h.run(f"cf {other} confirm {token}", "failed")
+    assert "Wrong token" in h.comments[-1] and owner not in h.comments[-1]
+    h.run(confirm, "failed")
+    reply = h.comments[-1]
+    assert "already used" in reply and "Do not resubmit" in reply and "cf plan" not in reply
+    assert h.db.get("stack#" + h.target["identity"])["owner"] == owner
+    assert h.db.get("intent#" + token)["consumer"] == owner and len(h.requests) == 2
 
 
 def test_lost_progress_reply_does_not_redrive(host, monkeypatch):
@@ -741,12 +791,14 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         assert f"Step 1 · **`{'other' if action == 'destroy' else FOLDER}`**" in h.comments[-1]
         assert f"cf {action} pipeline demo step 1" in h.comments[-1]
         h.run(f"cf {action} pipeline demo step 2", "failed")
+        assert f"cf {action} pipeline demo step 1" in h.comments[-1]
+        assert f"`{'other' if action == 'destroy' else FOLDER}`" in h.comments[-1]
         h.run(f"cf {action} pipeline demo step 1")
         h.run(f"cf {action} confirm " + h.token())
         assert first.called == terminal and second.called != terminal
         assert h.comments[-1].index(command) < h.comments[-1].index(f"cf {action} pipeline demo step 2")
         h.run(f"cf {action} pipeline demo step 2", "failed")
-        assert command in h.comments[-1]
+        assert command in h.comments[-1] and "step 1" not in h.comments[-1]
         h.now += 2
         h.run(command)
         h.run(f"cf {action} pipeline demo step 2")
