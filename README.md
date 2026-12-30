@@ -247,3 +247,8 @@ The check script runs botocore simulations, builds a source archive and wheel,
 installs the wheel in a fresh environment and exercises the installed commands
 against a loopback AWS Query server with test credentials. Dependency installation
 may require package index access. No cloud environment or Jiffy checkout is needed.
+
+## License
+
+openci-cf is licensed under the [GNU Affero General Public License v3.0 only](LICENSE).
+Bundled fonts and icons retain their own licenses in the [console assets](src/openci_cf/console_assets/).
