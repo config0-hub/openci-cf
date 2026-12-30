@@ -5,14 +5,17 @@ const initial=()=>({layout:'map',collapsed:new Set(),expanded:new Set(),query:''
 const dialog=$('dialog')
 const scrollRoot=document.scrollingElement
 function revealRow(link){
-  const bounds=link.closest('[data-key]').getBoundingClientRect()
-  const top=0
-  const bottom=top+scrollRoot.clientHeight
-  const visibleTop=Math.max(top,$('#mast').getBoundingClientRect().bottom)
-  if(bounds.top<visibleTop+8)scrollRoot.scrollTop+=Math.floor(bounds.top-visibleTop-8)
-  else if(bounds.bottom>bottom-8)scrollRoot.scrollTop+=Math.ceil(bounds.bottom-bottom+8)
+  const row=link.closest('[data-key]').getBoundingClientRect()
+  const top=Math.max(0,$('#mast').getBoundingClientRect().bottom)+8
+  const bottom=scrollRoot.clientHeight-8
+  const bounds=row.height>bottom-top?link.getBoundingClientRect():row
+  if(bounds.top<top)scrollRoot.scrollTop+=Math.floor(bounds.top-top)
+  else if(bounds.bottom>bottom)scrollRoot.scrollTop+=Math.ceil(bounds.bottom-bottom)
 }
-function route(initialLoad=false){
+function route(reload=false){
+  const active=document.activeElement
+  const scroll=scrollRoot.scrollTop
+  const pane=reload?$('[data-pane][aria-pressed=true]'):null
   const [_,p,v,id]=location.hash.split('/')
   view=!local&&v==='drift'?'drift':'runs'
   document.documentElement.dataset.product=product
@@ -20,16 +23,27 @@ function route(initialLoad=false){
   // The route keeps the originating list, even when history opens another run type.
   current=detailFor(rows,id)
   document.title=`${current?current.verb+' · '+current.target:isDrift()?'Drift':'Runs'} — OpenCI ${products[product]}`
-  if(dialog.open)dialog.close()
+  if(!reload&&dialog.open)dialog.close()
   disconnectMap()
   mast()
-  if(current)detail(current)
+  if(current)detail(current,pane?.dataset.pane)
   else list()
+  if(reload){
+    scrollRoot.scrollTop=scroll
+    if(active===pane)$('[data-pane][aria-pressed=true]')?.focus({preventScroll:true})
+    const search=$('#search')
+    if(search&&active.id==='search'){
+      search.focus({preventScroll:true})
+      search.setSelectionRange(active.selectionStart,active.selectionEnd,active.selectionDirection)
+    }
+    return
+  }
   const remembered=!current&&state.last&&(
     (state.lastCheck&&$(`[data-check="${state.lastCheck}"]`))||$(`[data-id="${state.last}"]:not([hidden] *)`)
   )
   scrollRoot.scrollTop=current?0:state.scroll
-  if(!initialLoad)(remembered||$('#content')).focus({preventScroll:true})
+  const target=remembered||$('#content')
+  target.focus({preventScroll:true})
   if(remembered)revealRow(remembered)
 }
 function update(patch={},page=0,paging=false){
@@ -188,9 +202,10 @@ async function refresh(){
     if(!response.ok)throw new Error(data.error)
     rows=records(data)
     loaded=true
+    const refocus=button?.isConnected&&document.activeElement===document.body&&!dialog.open
     route(true)
     if(button){
-      $('[data-act=refresh]').focus({preventScroll:true})
+      if(refocus)$('[data-act=refresh]').focus({preventScroll:true})
       notify('History refreshed')
     }
   }catch(error){

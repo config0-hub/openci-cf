@@ -180,6 +180,10 @@ function result(r){
   if(r.running)return '<span class="muted">In progress</span>'
   if(r.action==='report'&&r.overallFailure)return `<span>${esc(r.stack_status||'No evidence')} <small class="bad">${r.overallFailure}</small></span>`
   if(r.request_only)return 'Request only'
+  const value=stackResult(r)
+  return r.overallFailure?`<div>${value}<small class="bad">${r.overallFailure}</small></div>`:value
+}
+function stackResult(r){
   if(r.resources)return `${r.resources.length} listed`
   if(r.no_change===true)return 'No changes'
   if(!r.changes?.length)return esc(r.stack_status||r.operation||'No evidence')

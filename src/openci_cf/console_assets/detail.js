@@ -12,7 +12,7 @@ function newerLinks(r){
     <span class="jump">View ${t.drift?'check':'run'} ${ico('arrow-right',15)}</span>
   </a>`).join('')}</div>`
 }
-function detail(r){
+function detail(r,pane='evidence'){
   const past=historicalCheck(r)
   const title=r.drift?'Drift check':r.verb
   $('#content').innerHTML=`<article class="frame detail">
@@ -42,7 +42,7 @@ function detail(r){
       ${nextStep(r)}</aside>
    </div>`}
   </article>`
-  if(!r.folders)showPane('evidence')
+  if(!r.folders)showPane(pane)
 }
 function folderLinks(r){
   return `<section class="panel review folders"><div class="sectionhead"><h2>Choose a folder</h2></div>
@@ -56,7 +56,7 @@ function showPane(key){
   $('#pane').innerHTML=({evidence,record,history:targetHistory})[key](current)
 }
 function timeline(r){
-  return `<ol>${[['Run created',r.created_at],['Folder submitted',r.submitted_at],['Run updated',r.updated_at]]
+  return `<ol>${[['Run created',r.created_at],['Folder preparation started',r.submitted_at],['Run updated',r.updated_at]]
     .filter(([,time])=>time).map(([label,time])=>`<li><span class="sig">${ico('clock-3')}</span><div>${label}<small>${formatDay(time*1000)}</small></div><time>${clock(time*1000)} UTC</time></li>`).join('')}</ol>`
 }
 function nextStep(r){
@@ -94,6 +94,7 @@ function evidence(r){
     explanation=esc(r.reconciliation)
   }else if(r.execution==='Submitted'){
     explanation=`Awaiting verified result. Check the engine execution and run <code>openci-cf collect ${esc(r.id)}</code>.
+      Use the same journal. If you specified <code>--db PATH</code>, put it before <code>collect</code>.
       If the result is missing, collect again with the same ID when it arrives.
       Do not resubmit or clear locks while the outcome is uncertain. Have an operator reconcile stack events and status
       for the recorded ARN and verify all work, including rollback, has stopped.`
@@ -111,6 +112,7 @@ function evidence(r){
     kind='warn'
   }else if(r.no_change===true)explanation='The preview reported no changes.'
   else if(!r.changes&&!r.stack_status)explanation='No stack result recorded.'
+  if(r.preview&&r.overallFailure&&!r.reconciliation)explanation='The overall run failed. This preview cannot authorize a change. '+explanation
   if(r.failed)kind='bad'
   const banner=`<div class="banner ${kind}">${ico(r.failed?'circle-alert':r.risk?'triangle-alert':'info',20)}<div><h2>${label}</h2><p>${explanation}</p></div></div>`
   const items=r.changes||r.resources
@@ -128,11 +130,16 @@ function operation(item){
 function openHelp(showKeys=false){
   const keys=`<dl class="record keyslist">${[['Search','/'],['Move between runs','↑ ↓'],['Open focused item','Enter'],['Return or dismiss','Esc'],['Keyboard shortcuts','?']].map(([label,key])=>fact(label,`<kbd>${key}</kbd>`)).join('')}</dl>`
   const body=local?keys:`
-    <p>Review the stack, account, commit, removals and replacements on the open GitHub pull request. Planning can create a change set. Drift checks cannot approve a change.</p><p>Apply and destroy each need their own current preview, authorized request and separate confirmation on GitHub. Follow the bot’s instructions on the PR. Never paste a confirmation here.</p>
+    <p>Post one command per comment on the open PR. Replace FOLDER with the target path.</p>
+    <code class="snippet">cf plan FOLDER<br>cf report FOLDER<br>cf drift FOLDER</code>
+    <p>Planning can create a change set. Review the stack, account, commit, removals and replacements.</p>
+    <p>Apply and destroy each need their own current PR preview, any required approval for the latest commit, an authorized request and separate confirmation. Follow the bot’s reply on GitHub. Never paste a confirmation here.</p>
     <details${showKeys?' open':''}><summary${showKeys?' autofocus':''}>Keyboard shortcuts${ico('chevron-down')}</summary>
       ${keys}
     </details>`
   dialog.innerHTML=`<div class="sectionhead"><h2 id="dialogTitle">${local?'Keyboard shortcuts':'GitHub PR guide'}</h2>${action('close','x','Close','iconbtn')}</div><div class="help">${body}</div>`
   dialog.showModal()
-  if(showKeys&&!local)$('dialog summary').scrollIntoView()
+  if(!local)$('dialog details').ontoggle=e=>{
+    if(e.target.open)$('dialog summary').scrollIntoView()
+  }
 }

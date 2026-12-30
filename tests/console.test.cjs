@@ -79,10 +79,36 @@ test('local engine acknowledgement cannot distinguish pending from uncertain col
     assert.match(context.result(r),/Awaiting verified result/)
     const detail=context.evidence(r)
     assert.ok(detail.includes('openci-cf collect '+r.id))
+    assert.match(detail,/same journal.*--db PATH.*before.*collect/s)
     assert.match(detail,/Do not resubmit or clear locks/)
     assert.match(detail,/operator.*stack events and status/)
   }
   assert.equal(rows(submitted)[0].execution,'In progress')
+})
+
+test('a prepared job can fail without being submitted',()=>{
+  const [r]=rows({status:'infrastructure_error',submitted_at:2})
+  assert.match(context.timeline(r),/Folder preparation started.*00:00:02 UTC/)
+  assert.doesNotMatch(context.timeline(r),/submitted/i)
+  assert.doesNotMatch(context.evidence(r),/--db/)
+})
+
+test('mixed previews keep folder results and evidence without authorizing a change',()=>{
+  for(const action of ['plan','plan_destroy']){
+    const preview={action,status:'infrastructure_error'}
+    const evidence=action==='plan'?{changes:[{Action:'Add'}]}:{resources:[{LogicalResourceId:'Demo'}]}
+    const [good,bad]=rows(
+      {...preview,folder:'a',folder_key:'.1',folder_status:'succeeded',...evidence},
+      {...preview,folder:'b',folder_key:'.2',folder_status:'infrastructure_error'})
+    assert.equal(good.execution,'Completed')
+    assert.equal(bad.execution,'Failed')
+    assert.deepEqual([good,bad].filter(r=>r.failed),[bad])
+    assert.equal(context.detailFor([good,bad],'abc').execution,'Failed')
+    assert.match(context.result(good),action==='plan'?/\+1.*Overall run failed/s:/1 listed.*Overall run failed/s)
+    assert.match(context.evidence(good),/cannot authorize/)
+    assert.match(context.evidence(good),action==='plan'?/change set/:/Inventory/)
+    assert.match(context.nextStep(good),/Overall run failed/)
+  }
 })
 
 test('partial report distinguishes stack evidence, folder outcomes and overall failure',()=>{
@@ -123,11 +149,13 @@ test('refresh keeps the execution filter selectable after the last active run fi
 })
 
 test('one Help control serves the hosted guide and local journal',()=>{
-  const mast={},dialog={showModal(){}}
+  const mast={},dialog={showModal(){}},details={open:true}
+  let revealed=0
   const theme={setAttribute(){}}
   const document={
     documentElement:{dataset:{}},
-    querySelector:selector=>({'#mast':mast,'[data-act=theme]':theme,'dialog summary':{scrollIntoView(){}}})[selector]
+    querySelector:selector=>({'#mast':mast,'[data-act=theme]':theme,'dialog details':details,
+      'dialog summary':{scrollIntoView(){revealed++}}})[selector]
   }
   Object.assign(context,{document,dialog,view:'runs',current:null,isDrift:()=>false})
   for(const source of ['DynamoDB','SQLite']){
@@ -142,10 +170,66 @@ test('one Help control serves the hosted guide and local journal',()=>{
     assert.match(dialog.innerHTML,/Keyboard shortcuts.*<kbd>\?<\/kbd>/s)
     if(source==='DynamoDB'){
       assert.match(dialog.innerHTML,/GitHub PR guide.*<details><summary>Keyboard shortcuts/s)
+      assert.match(dialog.innerHTML,/one command per comment/i)
+      for(const command of ['plan','report','drift'])assert.ok(dialog.innerHTML.includes('cf '+command+' FOLDER'))
+      assert.match(dialog.innerHTML,/create a change set.*approval.*separate confirmation/s)
+      assert.doesNotMatch(dialog.innerHTML,/confirm TOKEN|--db/)
+      details.ontoggle({target:details})
+      assert.equal(revealed,1)
       context.openHelp(true)
       assert.match(dialog.innerHTML,/<details open>/)
     }else{
-      assert.doesNotMatch(dialog.innerHTML,/GitHub|<details/)
+      assert.doesNotMatch(dialog.innerHTML,/GitHub|<details|cf plan|drift/i)
     }
   }
+})
+
+test('a delayed refresh preserves Help, search selection and the selected detail pane',async()=>{
+  const dialog={open:false,close(){this.open=false}}
+  const scroll={clientHeight:420,scrollTop:100}
+  const content={setAttribute(){},removeAttribute(){},focus(){}}
+  const button={isConnected:true,focus(){document.activeElement=this}}
+  const search={id:'search',focus(){document.activeElement=this},setSelectionRange(...args){this.range=args}}
+  const document={documentElement:{dataset:{}},scrollingElement:scroll,fonts:{ready:Promise.resolve()},
+    addEventListener(){},body:{},querySelector:s=>elements[s]}
+  document.activeElement=document.body
+  const elements={dialog,'#content':content,'#search':search,'[data-act=refresh]':button,
+    '#mast':{getBoundingClientRect:()=>({bottom:49})}}
+  let pane
+  const app=vm.createContext({document,window:document,history:{},location:{hash:'#/cf/runs'},
+    $:document.querySelector,revealActive(){},disconnectMap(){},mast(){document.activeElement=document.body},
+    list(){},detail(r,key){pane=key},setTimeout(){},clearTimeout(){},
+    fetch:async()=>({ok:true,json:async()=>({source:'DynamoDB',at:2,runs:[run]})})})
+  elements['#toast']={}
+  for(const file of ['data','app']){
+    await vm.runInContext(fs.readFileSync(__dirname+'/../src/openci_cf/console_assets/'+file+'.js','utf8'),app)
+  }
+  let pending=app.refresh()
+  dialog.open=true
+  await pending
+  assert.ok(dialog.open)
+  dialog.close()
+  pending=app.refresh()
+  document.activeElement={id:'search',selectionStart:1,selectionEnd:4,selectionDirection:'backward'}
+  await pending
+  assert.equal(document.activeElement,search)
+  assert.deepEqual(search.range,[1,4,'backward'])
+  app.location.hash='#/cf/runs/abc'
+  dialog.open=true
+  app.route()
+  assert.ok(!dialog.open)
+  const history={dataset:{pane:'history'},focus(){document.activeElement=this}}
+  pending=app.refresh()
+  elements['[data-pane][aria-pressed=true]']=history
+  document.activeElement=history
+  await pending
+  assert.equal(pane,'history')
+  assert.equal(document.activeElement,history)
+
+  // Escape can return to a card taller than the space below the pinned header.
+  const link={getBoundingClientRect:()=>({top:25,bottom:43}),
+    closest:()=>({getBoundingClientRect:()=>({top:5,bottom:412,height:407})})}
+  scroll.scrollTop=100
+  app.revealRow(link)
+  assert.ok(25+100-scroll.scrollTop>49)
 })
