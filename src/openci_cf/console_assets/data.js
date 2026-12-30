@@ -22,8 +22,11 @@ function records(data){
   targets.clear()
   checks.clear()
   // Check the whole preview before filtering by target or paging the results.
-  const incomplete=new Set()
-  for(const r of data.runs)if(r.folder_key&&r.folder_status!=='succeeded')incomplete.add(r.run_id)
+  const incomplete=new Set(),started=new Set()
+  for(const r of data.runs)if(r.folder_key){
+    if(r.folder_status)started.add(r.run_id)
+    if(r.folder_status!=='succeeded')incomplete.add(r.run_id)
+  }
   return data.runs.map((r,index)=>{
     const id=r.run_id,repo=local?'Local journal':r.repo_name
     const short=encodeURIComponent(id)+(r.folder_key||'')
@@ -42,10 +45,14 @@ function records(data){
     const execution=r.reconciliation?'Unresolved'
       : local&&state==='submitted'?'Submitted'
       : Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
-    const overall=perFolder&&runFailed&&execution!=='Failed'?'Overall run failed.'
+    // Poll can verify a change before the controller saves the terminal run.
+    const confirmed=r.request_only===false&&['apply','destroy'].includes(r.action)
+    const verifiedStack=confirmed&&runFailed&&r.folder_status==='succeeded'&&!r.reconciliation?r.stack_status:''
+    const overall=verifiedStack||(perFolder&&runFailed&&execution!=='Failed')?'Overall run failed.'
       : completedPreview&&executionNames[r.status]==='In progress'?'Overall run in progress.':''
-    // Once every folder succeeds, only the run can signal work left or a failure.
-    const triage=completedPreview&&!incomplete.has(id)?executionNames[r.status]:execution
+    // Before any folder starts and after all succeed, triage by the run alone.
+    const blocked=preview&&r.folder_key&&runFailed&&!started.has(id)
+    const triage=blocked||(completedPreview&&!incomplete.has(id))?executionNames[r.status]:execution
     const failed=triage==='Failed',running=triage==='In progress'
     const totals=operationNames.map(name=>r.changes?.filter(c=>c.Action===name).length||0)
     const risk=preview&&!!(r.resources||totals[2]||
@@ -55,7 +62,7 @@ function records(data){
     const pr=Number.isSafeInteger(r.pr_number)&&r.pr_number>0?r.pr_number:null
     const verb=(Object.hasOwn(actions,r.action)?actions[r.action]:'Run')+(r.request_only?' request':'')
     const row={...r,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,risk,
-      preview,attention,overall,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
+      preview,attention,overall,verifiedStack,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
     if(!targets.has(i))targets.set(i,[])
     targets.get(i).push(row)
     if(drift&&r.folder){

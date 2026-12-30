@@ -43,7 +43,7 @@ function leaf(r){
   return `<li class="leaf" data-key="${r.short}">
     <div class="leaf-line">
       <div class="run">
-        <div class="identity"><span class="leaf-name">${rowIcon(r)}${runLink(r,r.target)}</span>${status(r.execution)}</div>
+        <div class="identity"><span class="leaf-name">${rowIcon(r)}${runLink(r,r.target)}</span>${executionStatus(r)}</div>
         <div class="meta">
           <strong>${r.verb}</strong>${sourceLink(r)}${commit(r)}
           <time title="${runDate(r)}">${ago(r.time)}</time>

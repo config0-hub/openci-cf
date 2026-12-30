@@ -1,6 +1,8 @@
 const fact=(name,value)=>value?`<div><dt>${name}</dt><dd>${value}</dd></div>`:''
 const coded=(name,value)=>value?fact(name,`<code>${esc(value)}</code>${copy(value,name)}`):''
-const pair=(r,showOverall=r.preview)=>(findingLabel(r)?finding(r):'')+status(r.execution)+(showOverall?overallStatus(r):'')
+const pair=(r,showOverall=r.preview)=>r.verifiedStack
+  ? `<span>Stack · ${esc(r.verifiedStack)}</span>`+overallStatus(r)
+  : (findingLabel(r)?finding(r):'')+status(r.execution)+(showOverall?overallStatus(r):'')
 function newerLinks(r){
   const newer=[...new Set([latestDrift(r),latestRun(r)])].filter(t=>t&&t.index<r.index)
   if(!newer.length)return ''
@@ -60,10 +62,11 @@ function timeline(r){
 }
 const journalReminder=(verb,format=String)=>`Use the same journal. If you specified ${format('--db PATH')}, put it before ${format(verb)}.`
 const commandWord=word=>`<code>${word}</code>`
+const checkpointNote=r=>r.verifiedStack&&r.pipeline?'No checkpoint credit.':''
 function nextStep(r){
-  const execution=r.preview&&r.overall?'Folder · '+r.execution:r.execution
+  const execution=r.verifiedStack?'Stack · '+r.verifiedStack:r.preview&&r.overall?'Folder · '+r.execution:r.execution
   const reminder=local&&r.reconciliation?journalReminder('abandon'):''
-  const summary=[r.repo,r.verb+' · '+r.target,runDate(r),execution,r.finding,r.overall,r.reconciliation,reminder,warningLabel(r),r.sha,r.id].filter(Boolean).join('\n')
+  const summary=[r.repo,r.verb+' · '+r.target,runDate(r),execution,r.finding,r.overall,checkpointNote(r),r.reconciliation,reminder,warningLabel(r),r.sha,r.id].filter(Boolean).join('\n')
   return `<section class="panel next"><h2>${r.pr?'Review on GitHub':'Read only'}</h2>
   ${r.pr?`<p>Check the target, pinned commit and required approvals on ${sourceLink(r)}. Requests and confirmations stay on GitHub.</p>`:''}
   <button class="link" data-copy="${esc(summary)}">${ico('copy',15)}Copy review summary</button></section>`
@@ -117,6 +120,10 @@ function evidence(r){
   }else if(r.no_change===true)explanation='The preview reported no changes.'
   else if(!r.changes&&!r.stack_status)explanation='No stack result recorded.'
   if(r.preview&&r.overall&&!r.reconciliation)explanation=r.overall+' This preview cannot authorize a change. '+explanation
+  if(r.verifiedStack){
+    label=r.overall
+    explanation=['Verified stack status · '+esc(r.verifiedStack)+'.',checkpointNote(r),explanation].filter(Boolean).join(' ')
+  }
   if(r.failed)kind='bad'
   const banner=`<div class="banner ${kind}">${ico(r.failed?'circle-alert':r.risk?'triangle-alert':'info',20)}<div><h2>${label}</h2><p>${explanation}</p></div></div>`
   const items=r.changes||r.resources

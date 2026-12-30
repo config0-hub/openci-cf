@@ -15,11 +15,12 @@ const findingLabel=r=>r.finding||warningLabel(r)
 function finding(r){
   return r.drift?status(r.finding):`<span class="status warn"><span class="sig">${ico('triangle-alert',17)}</span>${warningLabel(r)}</span>`
 }
-function status(label){
+function status(label,text=label){
   const kind=direction[label]||'neutral'
   const symbol={done:'circle-check',ok:'check',bad:'x',busy:'loader-circle',neutral:'circle-question-mark',warn:'triangle-alert'}[kind]
-  return `<span class="status ${kind}"><span class="sig">${ico(symbol,kind==='ok'||kind==='bad'?12:17)}</span>${label}</span>`
+  return `<span class="status ${kind}"><span class="sig">${ico(symbol,kind==='ok'||kind==='bad'?12:17)}</span>${text}</span>`
 }
+const executionStatus=r=>status(r.execution,r.verifiedStack?'Run failed':r.execution)
 const action=(cmd,icon,label,cls='btn')=>`<button type="button" class="${cls}" data-act="${cmd}" aria-label="${label}" title="${label}">${ico(icon,17)}<span>${label}</span></button>`
 const copy=(val,label)=>`<button class="iconbtn copy" data-copy="${esc(val)}" aria-label="Copy ${label}" title="Copy ${label}">${ico('copy',14)}</button>`
 const url=(id='',page=view,p=product)=>'#/'+p+'/'+page+(id?'/'+id:'')
@@ -177,6 +178,7 @@ function result(r){
   if(r.execution==='Submitted')return '<span class="muted">Awaiting verified result</span>'
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
+  if(r.verifiedStack)return `<span>${esc(r.verifiedStack).replaceAll('_','_<wbr>')}</span>`
   if(r.execution==='Failed')return '<span class="bad">Failed</span>'
   if(r.execution==='In progress')return '<span class="muted">In progress</span>'
   if(r.action==='report'&&r.overall)return `<span>${esc(r.stack_status||'No evidence')} ${overallStatus(r)}</span>`
@@ -200,14 +202,15 @@ function historyStrip(r){
   }).join('')}</div>`
 }
 function runLink(r,label){
-  return `<a class="open" href="${url(r.short)}" data-id="${r.short}" aria-label="${historicalCheck(r)?'Historical check':r.verb} · ${esc(r.target)} · ${findingLabel(r)?findingLabel(r)+" · ":""}${r.execution}${r.preview&&r.overall?' · '+r.overall:''}${r.pr?' · PR '+r.pr:''}">${esc(label)}</a>`
+  const outcome=r.verifiedStack?esc(r.verifiedStack)+' · '+r.overall:r.execution+(r.preview&&r.overall?' · '+r.overall:'')
+  return `<a class="open" href="${url(r.short)}" data-id="${r.short}" aria-label="${historicalCheck(r)?'Historical check':r.verb} · ${esc(r.target)} · ${findingLabel(r)?findingLabel(r)+" · ":""}${outcome}${r.pr?' · PR '+r.pr:''}">${esc(label)}</a>`
 }
 function row(r){
   const drift=isDrift()
   const anchor=label=>runLink(r,label)
   const target=`<td class="target"><strong>${drift?anchor(r.target):esc(r.target)}</strong><small>${esc(r.repo)}</small></td>`
   const run=`<td class="run"><div>${rowIcon(r)}<div>${anchor(r.verb)}<small class="mono">${esc(r.id.slice(0,8))}</small></div></div></td>`
-  const exec=`<td class="exec">${status(r.execution)}</td>`
+  const exec=`<td class="exec">${executionStatus(r)}</td>`
   return `<tr data-key="${r.short}">
     ${drift?target+`<td class="out">${status(r.finding)}</td>`+exec+`<td class="trend">${historyStrip(r)}</td>`:run+target+`<td class="out">${result(r)}</td>`+exec}
     <td class="source"><div>${sourceLink(r)}<span class="truncate">${esc(r.actor||'')}</span></div>${commit(r)}</td>

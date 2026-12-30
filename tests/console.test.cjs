@@ -96,6 +96,20 @@ test('a prepared job can fail without being submitted',()=>{
   assert.doesNotMatch(context.evidence(r),/--db/)
 })
 
+test('Failed includes a blocked preview without inventing folder results',()=>{
+  for(const action of ['plan','plan_destroy']){
+    const a={action,status:'failed',folder:'a',folder_key:'.1'}
+    const b={...a,folder:'b',folder_key:'.2'}
+    for(const r of rows(a,b)){
+      assert.equal(r.execution,'Unknown')
+      assert.ok(r.failed&&r.attention&&!r.running)
+      assert.match(context.evidence(r),/Overall run failed.*cannot authorize/s)
+    }
+    const [missing,failed]=rows(a,{...b,folder_status:'failed'})
+    assert.deepEqual([missing,failed].filter(r=>r.failed),[failed])
+  }
+})
+
 test('mixed previews keep folder results and evidence without authorizing a change',()=>{
   for(const action of ['plan','plan_destroy']){
     const preview={action,status:'infrastructure_error'}
@@ -137,6 +151,28 @@ test('completed folders keep the overall preview visible until the run succeeds'
           else assert.match(text,pending?/Overall run in progress/:/Overall run failed/)
         }
       }
+    }
+  }
+})
+
+test('a failed confirmation keeps the verified stack outcome separate from the run',()=>{
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+  for(const [action,stack_status] of [['apply','UPDATE_COMPLETE'],['destroy','DELETE_COMPLETE']]){
+    const confirmed={action,request_only:false,folder:'a',status:'infrastructure_error',
+      folder_status:'succeeded',stack_status,...(action==='destroy'?{resources:[]}:{changes:[{Action:'Add'}]})}
+    const [r]=rows(confirmed)
+    assert.ok(r.failed&&r.attention&&!r.running)
+    assert.equal(context.result(r).replace(/<[^>]+>/g,''),stack_status)
+    assert.match(context.row(r),/class="exec".*Run failed/)
+    for(const text of [context.evidence(r),context.nextStep(r),context.targetHistory(r)]){
+      assert.ok(text.includes(stack_status))
+      assert.match(text,/run failed/i)
+    }
+    assert.match(context.nextStep(r),/No checkpoint credit/)
+    if(action==='destroy')assert.match(context.evidence(r),/inventory cannot predict/)
+    for(const other of rows({...confirmed,request_only:true},{...confirmed,folder_status:undefined},
+      {...confirmed,stack_status:undefined},{...confirmed,reconciliation:'Do not resubmit.'})){
+      assert.doesNotMatch(context.result(other)+context.nextStep(other),/DELETE_COMPLETE|UPDATE_COMPLETE/)
     }
   }
 })
