@@ -25,6 +25,7 @@ test('unresolved dispatch stays distinct from a rejected job',()=>{
   assert.equal(pending.execution,'Unresolved')
   assert.match(context.evidence(pending),/Do not resubmit/)
   assert.match(context.nextStep(pending),/Do not resubmit/)
+  assert.doesNotMatch(context.evidence(pending)+context.nextStep(pending),/--db/)
   assert.equal(rejected.execution,'Failed')
 })
 
@@ -37,7 +38,7 @@ test('a failed drift run preserves completed, failed and missing folder outcomes
   assert.equal(clean.execution,'Completed')
   assert.equal(clean.finding,'Clean')
   assert.equal(clean.failed,false)
-  assert.equal(clean.overallFailure,'Overall run failed.')
+  assert.equal(clean.overall,'Overall run failed.')
   assert.equal(failed.execution,'Failed')
   assert.equal(failed.finding,'Unknown')
   assert.equal(missing.execution,'Unknown')
@@ -58,13 +59,15 @@ test('an accepted pipeline link opens all prepared folders without picking one',
 test('local execution needs attention only after an uncertain error',()=>{
   const active={...run,status:'executing',operation:'CREATE',changes:[{Action:'Add'}]}
   const [busy,pending]=context.records({source:'SQLite',at:2,runs:[
-    active,{...active,reconciliation:'Do not resubmit. Reconcile stack events and status.'}
+    active,{...active,reconciliation:'Do not resubmit. Reconcile stack events and status before using openci-cf abandon abc.'}
   ]})
   assert.ok(busy.running&&!busy.attention)
   assert.equal(pending.execution,'Unresolved')
   assert.ok(pending.attention&&!pending.running)
   assert.match(context.result(pending),/Do not resubmit/)
-  assert.match(context.evidence(pending),/Reconcile stack events/)
+  for(const text of [context.evidence(pending),context.nextStep(pending)]){
+    assert.match(text,/Do not resubmit.*Reconcile stack events.*openci-cf abandon abc.*same journal.*--db PATH.*before.*abandon/s)
+  }
 })
 
 test('local engine acknowledgement cannot distinguish pending from uncertain collection',()=>{
@@ -111,6 +114,33 @@ test('mixed previews keep folder results and evidence without authorizing a chan
   }
 })
 
+test('completed folders keep the overall preview visible until the run succeeds',()=>{
+  context.view='runs'
+  for(const action of ['plan','plan_destroy']){
+    const evidence=action==='plan'?{changes:[{Action:'Add'}]}:{resources:[{LogicalResourceId:'Demo'}]}
+    const a={action,folder:'a',folder_key:'.1',folder_status:'succeeded',...evidence}
+    const b={...a,folder:'b',folder_key:'.2'}
+    const [first,waiting]=rows({...a,status:'running'},{...b,status:'running',folder_status:'running'})
+    assert.ok(!first.running&&waiting.running)
+    assert.match(context.nextStep(first),/Completed.*Overall run in progress/s)
+    for(const status of ['running','failed','infrastructure_error','succeeded']){
+      const pending=status==='running',failed=status==='failed'||status==='infrastructure_error'
+      for(const row of rows({...a,status},{...b,status})){
+        assert.equal(row.execution,'Completed')
+        assert.equal(row.running,pending)
+        assert.equal(row.failed,failed)
+        assert.equal(row.attention,failed||action==='plan_destroy')
+        assert.match(context.result(row),action==='plan'?/\+1/:/1 listed/)
+        if(status!=='succeeded')assert.match(context.evidence(row),/Folder · Completed.*cannot authorize/s)
+        for(const text of [context.result(row),context.targetHistory(row),context.nextStep(row)]){
+          if(status==='succeeded')assert.doesNotMatch(text,/Overall run/)
+          else assert.match(text,pending?/Overall run in progress/:/Overall run failed/)
+        }
+      }
+    }
+  }
+})
+
 test('partial report distinguishes stack evidence, folder outcomes and overall failure',()=>{
   const report={action:'report',status:'failed'}
   const [good,failed,missing]=rows(
@@ -120,7 +150,7 @@ test('partial report distinguishes stack evidence, folder outcomes and overall f
   assert.equal(good.execution,'Completed')
   assert.match(context.result(good),/CREATE_COMPLETE.*Overall run failed/)
   assert.match(context.evidence(good),/Report · Completed/)
-  assert.equal(good.overallFailure,'Overall run failed.')
+  assert.equal(good.overall,'Overall run failed.')
   assert.equal(failed.execution,'Failed')
   assert.equal(missing.execution,'Unknown')
   assert.equal(context.detailFor([good,failed,missing],'abc').execution,'Failed')

@@ -21,6 +21,9 @@ function records(data){
   local=data.source==='SQLite'
   targets.clear()
   checks.clear()
+  // Check the whole preview before filtering by target or paging the results.
+  const incomplete=new Set()
+  for(const r of data.runs)if(r.folder_key&&r.folder_status!=='succeeded')incomplete.add(r.run_id)
   return data.runs.map((r,index)=>{
     const id=r.run_id,repo=local?'Local journal':r.repo_name
     const short=encodeURIComponent(id)+(r.folder_key||'')
@@ -31,15 +34,19 @@ function records(data){
     const runFailed=executionNames[r.status]==='Failed'
     const terminal=runFailed||r.status==='succeeded'
     const preview=['plan','plan_destroy'].includes(r.action)
-    const perFolder=drift||r.action==='report'||(preview&&r.folder_key)
+    const completedPreview=preview&&r.folder_status==='succeeded'
+    const perFolder=drift||r.action==='report'||(preview&&r.folder_key)||completedPreview
     const state=perFolder&&r.folder
       ? r.folder_status??(terminal?undefined:r.status)
       : executionNames[r.folder_status]==='Failed'?r.folder_status:r.status
     const execution=r.reconciliation?'Unresolved'
       : local&&state==='submitted'?'Submitted'
       : Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
-    const overallFailure=perFolder&&runFailed&&execution!=='Failed'?'Overall run failed.':''
-    const failed=execution==='Failed',running=execution==='In progress'
+    const overall=perFolder&&runFailed&&execution!=='Failed'?'Overall run failed.'
+      : completedPreview&&executionNames[r.status]==='In progress'?'Overall run in progress.':''
+    // Once every folder succeeds, only the run can signal work left or a failure.
+    const triage=completedPreview&&!incomplete.has(id)?executionNames[r.status]:execution
+    const failed=triage==='Failed',running=triage==='In progress'
     const totals=operationNames.map(name=>r.changes?.filter(c=>c.Action===name).length||0)
     const risk=preview&&!!(r.resources||totals[2]||
       r.changes?.some(c=>['True','Conditional'].includes(c.Replacement)||
@@ -48,7 +55,7 @@ function records(data){
     const pr=Number.isSafeInteger(r.pr_number)&&r.pr_number>0?r.pr_number:null
     const verb=(Object.hasOwn(actions,r.action)?actions[r.action]:'Run')+(r.request_only?' request':'')
     const row={...r,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,risk,
-      preview,attention,overallFailure,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
+      preview,attention,overall,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
     if(!targets.has(i))targets.set(i,[])
     targets.get(i).push(row)
     if(drift&&r.folder){

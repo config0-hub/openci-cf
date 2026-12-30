@@ -158,7 +158,11 @@ def snapshot(table, trigger, path):
             "at": int(time()),
         }
     except FileNotFoundError:
-        message = "Journal not found. Set OPENCI_CF_DB to an existing journal."
+        message = (
+            "Journal not found. Retry checks the same path. "
+            "Restart with the correct path using openci-cf --db PATH console --local "
+            "or omit --db to use OPENCI_CF_DB or the default journal."
+        )
     except (PermissionError, sqlite3.Error):
         message = "Cannot read journal. Check the file, ownership and private permissions."
     except ClientError as error:

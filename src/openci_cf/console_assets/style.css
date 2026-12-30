@@ -392,6 +392,8 @@ textarea{background:var(--canvas);width:100%;height:150px;resize:vertical;color:
 .hist-flags,.hist-pr,.hist-row time,.hist-row>b,.hist-row>svg{grid-row:1/3}
 .hist-flags{display:grid;grid-template-columns:1fr 1fr;gap:8px;grid-column:2}
 .hist-flags>.status:only-child{grid-column:2}
+:is(.hist-flags,.outcomes):has(>small){flex-wrap:wrap;row-gap:4px}
+:is(.hist-flags,.outcomes)>small{grid-column:1/-1;overflow-wrap:normal;font-size:12px}
 .hist-pr{grid-column:3}
 .hist-row time{grid-column:4;font-size:12.5px;white-space:nowrap}
 .hist-row>b,.hist-row>svg{grid-column:5;justify-self:end}

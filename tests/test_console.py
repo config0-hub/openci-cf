@@ -147,7 +147,11 @@ def test_rejected_dispatch_is_not_unresolved(host):
 
 
 def test_local_console(aws):
-    assert snapshot(None, None, aws.db)[0] == 503
+    code, body = snapshot(None, None, aws.db)
+    assert code == 503
+    assert "Retry checks the same path" in body["error"]
+    assert "restart" in body["error"].lower() and "--db PATH" in body["error"]
+    assert "OPENCI_CF_DB" in body["error"] and str(aws.db) not in body["error"]
     assert not aws.db.exists()
     aws.run("history")
     assert snapshot(None, None, aws.db)[1]["runs"] == []

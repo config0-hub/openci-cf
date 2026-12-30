@@ -171,17 +171,18 @@ function results(){
   $('#count').textContent=(count>limit?`${start+1}–${start+page.length} of `:'')+count+' '+unit+(count===1?'':'s')
   for(const k of ['group','sort','goto','page'])if(focus?.[k])document.querySelector(`[data-${k}="${focus[k]}"]:not(:disabled)`)?.focus({preventScroll:true})
 }
+const overallStatus=r=>r.overall?`<small class="${direction[executionNames[r.status]]}">${r.overall}</small>`:''
 function result(r){
   if(r.reconciliation)return '<span class="risk">Do not resubmit</span>'
   if(r.execution==='Submitted')return '<span class="muted">Awaiting verified result</span>'
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
-  if(r.failed)return '<span class="bad">Failed</span>'
-  if(r.running)return '<span class="muted">In progress</span>'
-  if(r.action==='report'&&r.overallFailure)return `<span>${esc(r.stack_status||'No evidence')} <small class="bad">${r.overallFailure}</small></span>`
+  if(r.execution==='Failed')return '<span class="bad">Failed</span>'
+  if(r.execution==='In progress')return '<span class="muted">In progress</span>'
+  if(r.action==='report'&&r.overall)return `<span>${esc(r.stack_status||'No evidence')} ${overallStatus(r)}</span>`
   if(r.request_only)return 'Request only'
   const value=stackResult(r)
-  return r.overallFailure?`<div>${value}<small class="bad">${r.overallFailure}</small></div>`:value
+  return r.overall?`<div>${value}${overallStatus(r)}</div>`:value
 }
 function stackResult(r){
   if(r.resources)return `${r.resources.length} listed`
@@ -199,7 +200,7 @@ function historyStrip(r){
   }).join('')}</div>`
 }
 function runLink(r,label){
-  return `<a class="open" href="${url(r.short)}" data-id="${r.short}" aria-label="${historicalCheck(r)?'Historical check':r.verb} · ${esc(r.target)} · ${findingLabel(r)?findingLabel(r)+" · ":""}${r.execution}${r.pr?' · PR '+r.pr:''}">${esc(label)}</a>`
+  return `<a class="open" href="${url(r.short)}" data-id="${r.short}" aria-label="${historicalCheck(r)?'Historical check':r.verb} · ${esc(r.target)} · ${findingLabel(r)?findingLabel(r)+" · ":""}${r.execution}${r.preview&&r.overall?' · '+r.overall:''}${r.pr?' · PR '+r.pr:''}">${esc(label)}</a>`
 }
 function row(r){
   const drift=isDrift()

@@ -1,6 +1,6 @@
 const fact=(name,value)=>value?`<div><dt>${name}</dt><dd>${value}</dd></div>`:''
 const coded=(name,value)=>value?fact(name,`<code>${esc(value)}</code>${copy(value,name)}`):''
-const pair=r=>(findingLabel(r)?finding(r):'')+status(r.execution)
+const pair=(r,showOverall=r.preview)=>(findingLabel(r)?finding(r):'')+status(r.execution)+(showOverall?overallStatus(r):'')
 function newerLinks(r){
   const newer=[...new Set([latestDrift(r),latestRun(r)])].filter(t=>t&&t.index<r.index)
   if(!newer.length)return ''
@@ -19,8 +19,7 @@ function detail(r,pane='evidence'){
    <div class="crumb"><a class="link" href="${url()}" id="back">${ico('arrow-left',16)}Back to ${isDrift()?'Drift':'Runs'}</a><span class="runid">Run ID <code title="${esc(r.id)}">${esc(r.id.slice(0,8)+'…'+r.id.slice(-6))}</code>${copy(r.id,'run ID')}</span></div>
    <div class="detailtitle">
     ${rowIcon(r)}<h1>${title}<span class="divide">/</span>${esc(r.target)}</h1>
-    <div class="verdict${past?' past-result':''}">${past?'<span class="selection-age">Historical check</span>':''}${pair(r)}
-      ${r.overallFailure?`<span class="bad">${r.overallFailure}</span>`:''}
+    <div class="verdict${past?' past-result':''}">${past?'<span class="selection-age">Historical check</span>':''}${pair(r,true)}
     </div>
     <div class="runwhen">${ico('clock-3')}${runDate(r)}</div>
    </div>
@@ -59,8 +58,12 @@ function timeline(r){
   return `<ol>${[['Run created',r.created_at],['Folder preparation started',r.submitted_at],['Run updated',r.updated_at]]
     .filter(([,time])=>time).map(([label,time])=>`<li><span class="sig">${ico('clock-3')}</span><div>${label}<small>${formatDay(time*1000)}</small></div><time>${clock(time*1000)} UTC</time></li>`).join('')}</ol>`
 }
+const journalReminder=(verb,format=String)=>`Use the same journal. If you specified ${format('--db PATH')}, put it before ${format(verb)}.`
+const commandWord=word=>`<code>${word}</code>`
 function nextStep(r){
-  const summary=[r.repo,r.verb+' · '+r.target,runDate(r),r.execution,r.finding,r.overallFailure,r.reconciliation,warningLabel(r),r.sha,r.id].filter(Boolean).join('\n')
+  const execution=r.preview&&r.overall?'Folder · '+r.execution:r.execution
+  const reminder=local&&r.reconciliation?journalReminder('abandon'):''
+  const summary=[r.repo,r.verb+' · '+r.target,runDate(r),execution,r.finding,r.overall,r.reconciliation,reminder,warningLabel(r),r.sha,r.id].filter(Boolean).join('\n')
   return `<section class="panel next"><h2>${r.pr?'Review on GitHub':'Read only'}</h2>
   ${r.pr?`<p>Check the target, pinned commit and required approvals on ${sourceLink(r)}. Requests and confirmations stay on GitHub.</p>`:''}
   <button class="link" data-copy="${esc(summary)}">${ico('copy',15)}Copy review summary</button></section>`
@@ -88,13 +91,14 @@ function targetHistory(r){
   }).join('')}</div>`
 }
 function evidence(r){
-  let label=r.verb+' · '+r.execution,explanation='',kind='neutral'
+  let label=(r.preview&&r.overall?'Folder':r.verb)+' · '+r.execution,explanation='',kind='neutral'
   if(r.reconciliation){
     kind='warn'
     explanation=esc(r.reconciliation)
+    if(local)explanation+=' '+journalReminder('abandon',commandWord)
   }else if(r.execution==='Submitted'){
     explanation=`Awaiting verified result. Check the engine execution and run <code>openci-cf collect ${esc(r.id)}</code>.
-      Use the same journal. If you specified <code>--db PATH</code>, put it before <code>collect</code>.
+      ${journalReminder('collect',commandWord)}
       If the result is missing, collect again with the same ID when it arrives.
       Do not resubmit or clear locks while the outcome is uncertain. Have an operator reconcile stack events and status
       for the recorded ARN and verify all work, including rollback, has stopped.`
@@ -112,7 +116,7 @@ function evidence(r){
     kind='warn'
   }else if(r.no_change===true)explanation='The preview reported no changes.'
   else if(!r.changes&&!r.stack_status)explanation='No stack result recorded.'
-  if(r.preview&&r.overallFailure&&!r.reconciliation)explanation='The overall run failed. This preview cannot authorize a change. '+explanation
+  if(r.preview&&r.overall&&!r.reconciliation)explanation=r.overall+' This preview cannot authorize a change. '+explanation
   if(r.failed)kind='bad'
   const banner=`<div class="banner ${kind}">${ico(r.failed?'circle-alert':r.risk?'triangle-alert':'info',20)}<div><h2>${label}</h2><p>${explanation}</p></div></div>`
   const items=r.changes||r.resources
