@@ -121,3 +121,31 @@ test('refresh keeps the execution filter selectable after the last active run fi
   context.state.execution=''
   assert.equal(context.scopeRows().length,1)
 })
+
+test('one Help control serves the hosted guide and local journal',()=>{
+  const mast={},dialog={showModal(){}}
+  const theme={setAttribute(){}}
+  const document={
+    documentElement:{dataset:{}},
+    querySelector:selector=>({'#mast':mast,'[data-act=theme]':theme,'dialog summary':{scrollIntoView(){}}})[selector]
+  }
+  Object.assign(context,{document,dialog,view:'runs',current:null,isDrift:()=>false})
+  for(const source of ['DynamoDB','SQLite']){
+    context.rows=context.records({source,at:2,runs:[run]})
+    context.mast()
+    assert.equal(mast.innerHTML.match(/data-act="help"/g)?.length,1)
+    assert.match(mast.innerHTML,/aria-label="Help".*#i-book-open/)
+    assert.doesNotMatch(mast.innerHTML,/Activity|PR guide|Keyboard shortcuts|<h2>/)
+    assert.match(mast.innerHTML,/Runs<span class="nav-count">1/)
+    assert.equal(mast.innerHTML.includes('Drift'),source==='DynamoDB')
+    context.openHelp()
+    assert.match(dialog.innerHTML,/Keyboard shortcuts.*<kbd>\?<\/kbd>/s)
+    if(source==='DynamoDB'){
+      assert.match(dialog.innerHTML,/GitHub PR guide.*<details><summary>Keyboard shortcuts/s)
+      context.openHelp(true)
+      assert.match(dialog.innerHTML,/<details open>/)
+    }else{
+      assert.doesNotMatch(dialog.innerHTML,/GitHub|<details/)
+    }
+  }
+})

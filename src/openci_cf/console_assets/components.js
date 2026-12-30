@@ -38,13 +38,10 @@ function mast(){
     <div class="rail">
       ${brand()}
       <div class="product">${logo(product)}</div>
-      <nav aria-label="Primary"><h2>Activity</h2>
+      <nav aria-label="Primary">
         ${nav('runs','Runs',rows.length)}${local?'':nav('drift','Drift',checks.size)}
       </nav>
-      <div class="resources"><h2>Help</h2>
-        ${local?'':action('guide','book-open','PR guide','guide')}
-        ${action('keys','keyboard','Keyboard shortcuts','keys')}
-      </div>
+      ${action('help','book-open','Help','guide')}
     </div>
     <div class="tools">
       <div class="path">${current?`<a href="${url()}">${title}</a><span>/</span> ${esc(current.target)}`:title}</div>

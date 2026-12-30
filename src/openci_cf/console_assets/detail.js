@@ -125,10 +125,14 @@ function operation(item){
     <code>${esc(item.LogicalResourceId||'')}</code><code class="muted">${esc(item.ResourceType||'')}</code>
     ${details.length?`<p>${esc(details.join(' · '))}</p>`:''}</div>`
 }
-function openHelp(which){
-  const keys=which==='keys'
-  const body=keys?`<dl class="record keyslist">${[['Search','/'],['Move between runs','↑ ↓'],['Open focused item','Enter'],['Return or dismiss','Esc'],['Keyboard shortcuts','?']].map(([label,key])=>fact(label,`<kbd>${key}</kbd>`)).join('')}</dl>`:
-    '<p>Review the stack, account, commit, removals and replacements on the open GitHub pull request. Planning can create a change set. Drift checks cannot approve a change.</p><p>Apply and destroy each need their own current preview, authorized request and separate confirmation on GitHub. Follow the bot’s instructions on the PR. Never paste a confirmation here.</p>'
-  dialog.innerHTML=`<div class="sectionhead"><h2 id="dialogTitle">${keys?'Keyboard shortcuts':'GitHub PR guide'}</h2>${action('close','x','Close','iconbtn')}</div><div class="help">${body}</div>`
+function openHelp(showKeys=false){
+  const keys=`<dl class="record keyslist">${[['Search','/'],['Move between runs','↑ ↓'],['Open focused item','Enter'],['Return or dismiss','Esc'],['Keyboard shortcuts','?']].map(([label,key])=>fact(label,`<kbd>${key}</kbd>`)).join('')}</dl>`
+  const body=local?keys:`
+    <p>Review the stack, account, commit, removals and replacements on the open GitHub pull request. Planning can create a change set. Drift checks cannot approve a change.</p><p>Apply and destroy each need their own current preview, authorized request and separate confirmation on GitHub. Follow the bot’s instructions on the PR. Never paste a confirmation here.</p>
+    <details${showKeys?' open':''}><summary${showKeys?' autofocus':''}>Keyboard shortcuts${ico('chevron-down')}</summary>
+      ${keys}
+    </details>`
+  dialog.innerHTML=`<div class="sectionhead"><h2 id="dialogTitle">${local?'Keyboard shortcuts':'GitHub PR guide'}</h2>${action('close','x','Close','iconbtn')}</div><div class="help">${body}</div>`
   dialog.showModal()
+  if(showKeys&&!local)$('dialog summary').scrollIntoView()
 }
