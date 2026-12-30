@@ -931,6 +931,7 @@ def test_two_checkpoint_pipeline_and_reverse_delete(host):
         assert first.arn in h.comments[-1] and second.arn not in h.comments[-1]
         h.run(f"cf {action} confirm " + h.token())
         assert first.called == terminal and second.called != terminal
+        assert "Checkpoint 1/2 complete" in h.comments[-1]
         assert h.comments[-1].index(command) < h.comments[-1].index(f"cf {action} pipeline demo step 2")
         h.run(f"cf {action} pipeline demo step 2", "failed")
         assert command in h.comments[-1] and "step 1" not in h.comments[-1]
@@ -1356,16 +1357,26 @@ def test_engine_pythonpath(host):
         assert json.loads(result.stdout.split("=", 1)[1])["success"] is False
 
 
-def two_targets(h):
+def two_targets(h, action="apply"):
     h.settings["targets"]["other"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/other")
     h.pipeline = {"steps": [{"folder": FOLDER}, {"folder": "other"}]}
-    h.run("cf plan pipeline demo")
-    h.run("cf apply pipeline demo step 1")
+    plan = "cf plan pipeline demo"
+    if action == "destroy":
+        h.target["stack_id"] = ARN
+        h.settings["targets"]["other"]["stack_id"] = h.second.arn
+        h.stack.status = h.second.status = "CREATE_COMPLETE"
+        plan = "cf plan --destroy pipeline demo"
+    h.run(plan)
+    h.run(f"cf {action} pipeline demo step 1")
+    return plan
 
 
-def test_no_credit_on_terminal_write_failure(host, monkeypatch):
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_no_credit_on_terminal_write_failure(host, monkeypatch, action):
     h = host
-    two_targets(h)
+    plan = two_targets(h, action)
+    first = h.stack if action == "apply" else h.second
+    start = len(h.comments)
     put = Registry.put
 
     def fault(db, row, **kwargs):
@@ -1374,14 +1385,49 @@ def test_no_credit_on_terminal_write_failure(host, monkeypatch):
         put(db, row, **kwargs)
 
     monkeypatch.setattr(Registry, "put", fault)
-    with pytest.raises(RuntimeError):
-        h.run("cf apply confirm " + h.token())
+    with pytest.raises(RuntimeError, match="workflow task failed"):
+        h.run(f"cf {action} confirm " + h.token())
+    assert not h.db.get("run#" + h.run_id, "summary")
+    h.step("abort")
     h.step("abort")
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
+    accepted, reply = h.comments[start:]
+    assert "accepted" in accepted and len(h.requests) == 3
+    assert "infrastructure_error" in reply and "No checkpoint credit" in reply
+    assert first.status in reply and first.arn in reply
+    assert "succeeded" not in reply and "step 2" not in reply
+    h.now += 2
+    h.run(plan)
+    h.run(f"cf {action} pipeline demo step 2", "failed")
+    assert "No current checkpoint" in h.comments[-1]
+    h.run(f"cf {action} pipeline demo step 1")
+
+
+def test_lost_confirmation_reply_preserves_checkpoint(host, monkeypatch):
+    h = host
+    two_targets(h)
+    post = h.github
+    start = len(h.comments)
+
+    def lost_response(path, body=None):
+        result = post(path, body)
+        if body and "Checkpoint 1/2 complete" in body["body"]:
+            assert h.db.get("run#" + h.run_id)["status"] == "succeeded"
+            raise OSError("lost GitHub response")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h, "github", lost_response)
+        run = h.run("cf apply confirm " + h.token())
+    assert run["notification_failed"]
+    h.step("abort")
+    h.step("finish")
+    assert h.db.get(run["pk"]) == run and len(h.requests) == 3
+    accepted, reply = h.comments[start:]
+    assert "accepted" in accepted and "cf apply pipeline demo step 2" in reply
     h.now += 2
     h.run("cf plan pipeline demo")
-    h.run("cf apply pipeline demo step 2", "failed")
-    h.run("cf apply pipeline demo step 1")
+    h.run("cf apply pipeline demo step 2")
 
 
 def test_replaced_predecessor_invalidates_suffix(host):

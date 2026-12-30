@@ -353,11 +353,18 @@ def finish(db, git, run, failure=None, *, interrupted=False):
         rows.append(row)
     if interrupted:
         failure = "infrastructure_error"
-        run["reason"] = (
-            "Workflow interrupted. An engine job may still be running"
-            if any(dispatch_possible(row) for row in rows)
-            else INTERRUPTED_EARLY
-        )
+        if "confirm" in run and rows and rows[0]["status"] == "succeeded":
+            row = rows[0]
+            run["reason"] = (
+                f"Workflow interrupted after verifying `{row['folder']}` "
+                f"{row['stack_status']} (`{row['stack_id']}`)"
+            )
+            if run["checkpoint"]:
+                run["reason"] += ". No checkpoint credit"
+        elif any(dispatch_possible(row) for row in rows):
+            run["reason"] = "Workflow interrupted. An engine job may still be running"
+        else:
+            run["reason"] = INTERRUPTED_EARLY
     statuses = {r["status"] for r in rows}
     run["status"] = failure or next(
         (s for s in ("infrastructure_error", "failed") if s in statuses), "succeeded"
@@ -367,8 +374,11 @@ def finish(db, git, run, failure=None, *, interrupted=False):
             run["drift_detected"] = True
         elif rows and all(r.get("drift_detected") is False for r in rows):
             run["drift_detected"] = False
-    if "confirm" in run and run["status"] == "succeeded" and run["checkpoint"]:
+    confirmed = "confirm" in run and run["status"] == "succeeded"
+    if confirmed:
+        # The gate requires a saved confirmation. Leave the reply for Abort if this write fails.
         run.update(run["checkpoint"])
+        db.put(run)
     review = run["ingress_source"] == "github" and run["action"] in gates.PREVIEW.values()
     if (
         git
@@ -392,7 +402,8 @@ def finish(db, git, run, failure=None, *, interrupted=False):
                 run["status"] = "failed"
     elif review and run["status"] == "succeeded":
         run.update(status="failed", notification_failed=True)
-    db.put(run)
+    if not confirmed or run.get("notification_failed"):
+        db.put(run)
     return release(db, run)
 
 
