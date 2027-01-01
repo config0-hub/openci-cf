@@ -80,7 +80,10 @@ prompts that wait for a person are not jobs.
 * **The earlier version did not record it.** The run record lacks `review_published`. Its
   previews and prompts cannot authorize a change. Discard them and preview again.
 
-If you are not sure, preview again. That is always safe.
+If you are not sure, preview again. A new preview never applies or destroys anything. It can
+create a change set and reserve a new stack's name, and it replaces the current preview and
+any open prompt of that stack, also those of another pull request. See
+[side effects](HOSTED.md#side-effects-to-accept-before-enabling).
 
 ### Upgrade to outcome-first results
 

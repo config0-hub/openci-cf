@@ -331,7 +331,7 @@ class GitHub:
             except Failure:
                 raise config.InvalidPath(
                     "`template` must be a relative path inside `.openci_cf/`, without `..`. Use letters, "
-                    "digits, `.`, `_` and `-` in each name"
+                    "digits, `.`, `_` and `-` in each name, and at most 192 characters"
                 ) from None
             return self.file(sha, place)
 

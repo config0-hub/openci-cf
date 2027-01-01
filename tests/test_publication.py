@@ -1337,7 +1337,18 @@ def test_same_second_notice_waits_for_each_folder(still):
 
 
 @pytest.mark.parametrize(
-    "value", ["../secret", "/secret", "a/../../secret", "a b/secret", "", "x/.git/secret", 5, ["secret"]]
+    "value",
+    [
+        "../secret",
+        "/secret",
+        "a/../../secret",
+        "a b/secret",
+        "",
+        "x/.git/secret",
+        "secret" * 33,
+        5,
+        ["secret"],
+    ],
 )
 @pytest.mark.parametrize("alone", [True, False])
 def test_template_path_outside_the_folder_names_its_line_and_no_value(host, monkeypatch, value, alone):

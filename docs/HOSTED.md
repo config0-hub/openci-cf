@@ -385,7 +385,7 @@ Commit abc1234 · Requested by ci-service
   run on every request.
 * A config error names the file, the line and the field. The reply lists up to ten problems
   in the file, counts the rest and never repeats a value. This includes a `template` path that
-  leaves the folder or uses other characters. If GitHub does not return the template file, the
+  leaves the folder, is too long or uses characters that are not allowed. If GitHub does not return the template file, the
   reply says that the request failed and names no line. A hosted `timeout` must be a whole
   number of seconds from 61 to 3300. Without one, the service uses 1650.
 * An engine failure is one of a
