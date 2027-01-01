@@ -257,7 +257,7 @@ class Harness:
             self.comments.patch(number, body["body"])
             return {}
         if path.startswith("statuses/"):
-            assert method is None and len(body["description"]) <= 140
+            assert method is None and len(body["description"]) <= 140 and len(body["context"]) <= 255
             self.statuses.append(
                 (path.split("/")[1], body["context"], body["state"], body["description"])
             )

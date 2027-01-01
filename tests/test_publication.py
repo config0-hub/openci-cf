@@ -2,6 +2,7 @@
 
 import json
 import re
+from http.client import IncompleteRead
 
 import pytest
 from conftest import ACCOUNT, DATA, REGION
@@ -12,6 +13,7 @@ from openci_cf.console import snapshot
 from openci_cf.hosted import gates, github
 from openci_cf.hosted.github import COMMENT_LIMIT
 from openci_cf.hosted.ingress import usage
+from openci_cf.hosted.registry import folder_key
 from openci_cf.hosted.report import checks, context, summary
 
 pytest_plugins = ["test_hosted", "test_results"]
@@ -41,13 +43,13 @@ def shown(h, number):
     return h.comments[h.comments.ids.index(number)]
 
 
-def reject(monkeypatch, h, prefix, method):
+def reject(monkeypatch, h, prefix, method, error=None):
     """Refuse some GitHub writes. Nothing is published."""
     call = h.github
 
     def refused(path, body=None, *verb):
         if path.startswith(prefix) and method in verb:
-            raise OSError("private")
+            raise error or OSError("private")
         return call(path, body, *verb)
 
     monkeypatch.setattr(h, "github", refused)
@@ -243,15 +245,23 @@ def test_result_moves_to_a_new_comment_if_the_first_was_deleted(host, monkeypatc
     assert not fence(acknowledged) and not fence(result)
 
 
-def test_lost_progress_edit_does_not_send_the_job_twice(host, monkeypatch):
+@pytest.mark.parametrize(
+    "error", [OSError("lost"), IncompleteRead(b""), ValueError("not JSON"), github.Failure("502")]
+)
+def test_lost_progress_edit_does_not_send_the_job_twice(host, monkeypatch, error):
     h = host
     existing(h)
     _, token = prompted(h)
     confirmed(h, token)
-    reject(monkeypatch, h, "issues/comments/", "PATCH")
+    reject(monkeypatch, h, "issues/comments/", "PATCH", error)
     for _ in range(2):
         assert h.step("submit", folder=FOLDER) == {"pending": True}
-    assert len(h.requests) == 2 and h.db.get("run#" + h.run_id)["status"] == "running"
+    row = h.db.get("run#" + h.run_id, folder_key(FOLDER))
+    assert len(h.requests) == 2 and row["status"] == "running"
+    h.engine(h.requests[-1])
+    h.step("poll", folder=FOLDER)
+    h.step("finish")
+    assert h.db.get("run#" + h.run_id)["status"] == "succeeded"
 
 
 def test_prompt_from_an_earlier_release_still_works(host):
@@ -414,7 +424,9 @@ def test_busy_preview_does_not_overwrite_the_active_one(host):
     assert [item[:3] for item in h.statuses] == [(NEXT, PLAN, "error")]
 
 
-@pytest.mark.parametrize("error,asked", [(github.Failure("refused"), 1), (OSError("private"), 2)])
+@pytest.mark.parametrize(
+    "error,asked", [(github.Refused("no"), 1), (github.Failure("502"), 2), (OSError("private"), 2)]
+)
 def test_token_without_status_permission_changes_nothing_else(host, monkeypatch, error, asked):
     h = host
     other(h)
@@ -436,10 +448,36 @@ def test_token_without_status_permission_changes_nothing_else(host, monkeypatch,
     assert h.token()
 
 
+@pytest.mark.parametrize(
+    "code,refused", [(401, True), (403, True), (404, True), (422, False), (502, False)]
+)
+def test_only_a_refusal_speaks_for_the_token(monkeypatch, code, refused):
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.status = code
+
+        def request(self, *args):
+            pass
+
+        def getresponse(self):
+            return self
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(github, "HTTPSConnection", Connection)
+    git = github.GitHub({"repo": "org/repo", "github_token": "t"})
+    with pytest.raises(github.Failure, match="GitHub request failed") as caught:
+        git.request("statuses/" + SHA, {})
+    assert isinstance(caught.value, github.Refused) == refused
+
+
 def test_check_names_are_stable_short_and_distinct():
     assert context("plan", "a/b", ["a/b", "c"]) == "openci-cf/plan/a/b"
     names = {context("plan", name, ["App", "app"]) for name in ("App", "app")}
     assert len({name.casefold() for name in names}) == 2
+    longest = "D" * 192
+    assert len(context("plan_destroy", longest, [longest, longest.lower()])) <= 255
     row = dict(previewed("a", []), status="failed", reason="R" * 500)
     run = saved("plan", row, status="failed")
     ((_, status),) = checks(run, [row], ["a"], ["a"], 9)

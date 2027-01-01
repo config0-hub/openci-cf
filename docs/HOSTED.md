@@ -458,7 +458,9 @@ name ends with a short suffix.
   says which.
 * There is no pending check, because a stopped workflow could never finish it. No check
   means that no preview finished for that commit. After another preview of the same commit
-  starts, the check shows the earlier result until the new one ends.
+  starts, the check shows the earlier result until the new one ends. It also keeps the
+  earlier result if the new run is stopped from outside or GitHub does not accept the new
+  status. The registry has the current state, and apply and destroy always check it.
 * A preview skipped because the same preview is already running posts no check. The running
   one does.
 
@@ -543,7 +545,8 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   Preview comments no longer contain the plan as JSON. Read it from these rows.
   No openci-tf policy checks are synthesized. Runs can also carry the optional fields
   `change_comment_id`, `progress_comment_id`, `result_comment_id`, `checks_missing` and
-  `busy`. `notice#<digest>/meta` rows hold skipped notices and expire like runs.
+  `busy`. A change that succeeded has its result in `change_comment_id` and no
+  `result_comment_id`. `notice#<digest>/meta` rows hold skipped notices and expire like runs.
 * For `gitops/pr_machine.py`, change the command prefix to `cf` in the openci-cf
   adapter. Match numeric `command_comment_id` exactly, with
   `notification_target.type=github_pr` and PR number. A destroy plan uses

@@ -27,6 +27,10 @@ class ClosedPullRequest(Failure):
     pass
 
 
+class Refused(Failure):
+    """GitHub does not let this token do this."""
+
+
 class Unreadable(ValueError):
     """A config that cannot be read at all. Its text names the place and never quotes the file."""
 
@@ -128,6 +132,8 @@ class GitHub:
                 },
             )
             response = conn.getresponse()
+            if response.status in (401, 403, 404):
+                raise Refused("GitHub request failed")
             require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
             # A comparison includes patches, and a tree names every file. Larger answers fail to parse.
             return json.loads(response.read(2**25))
@@ -192,11 +198,11 @@ class GitHub:
         refused = False
         for folder, status in items:
             try:
-                # One refusal answers for the token. Lost replies say nothing about the next folder.
+                # One refusal answers for the token. Any other failure says nothing about the next folder.
                 require(not refused and time.monotonic() < deadline, "Commit status skipped")
                 self.request(f"statuses/{sha}", status)
             except READ_ERRORS as exc:
-                refused = refused or isinstance(exc, Failure)
+                refused = refused or isinstance(exc, Refused)
                 missing.append(folder)
         return missing
 
