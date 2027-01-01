@@ -194,7 +194,7 @@ class GitHub:
     def files(self, pr, expected, deadline):
         """Read every page once. Never treat a partial or repeating list as the whole change."""
         found = []
-        for page in range(1, FILE_LIMIT // FILE_PAGE + 2):
+        for page in range(1, FILE_LIMIT // FILE_PAGE + 1):
             require(time.monotonic() < deadline, "Changed files took too long to read")
             batch = self.request(f"pulls/{pr}/files?per_page={FILE_PAGE}&page={page}")
             for item in batch:

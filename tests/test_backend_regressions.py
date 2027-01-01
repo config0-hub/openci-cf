@@ -257,7 +257,7 @@ def test_file_limit(auto, monkeypatch, number):
     h.files += [file(f"lib/{n:04d}") for n in range(number - 1)]
     reads = on_read(h, monkeypatch, lambda number, page, result: result)
     if number == 3000:
-        assert h.run(pushed(h, FIRST))["jobs"] == [FOLDER] and reads == [*range(1, 32)] * 2
+        assert h.run(pushed(h, FIRST))["jobs"] == [FOLDER] and reads == [*range(1, 31)] * 2
     else:
         run = h.run(pushed(h, FIRST), "failed")
         assert run["reason"] == "Incomplete list of changed files" and not reads
