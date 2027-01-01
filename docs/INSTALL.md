@@ -90,6 +90,25 @@ stay the same.
 To go back, install the earlier commit under a new key and replan. Set `auto_preview` to
 `false` first. The earlier version ignores pull request events.
 
+### Upgrade to one comment for each change and folder checks
+
+This upgrade needs the new ZIP only. Template parameters and IAM roles stay the same.
+
+* **Folder checks need a token permission.** Add **Commit statuses: write** to the service's
+  GitHub token to see a [check for each folder](HOSTED.md#folder-checks). Without it,
+  previews and changes work as before and the "accepted" comment says that the status was
+  not confirmed. Do not require a check in the branch rules before you have seen it on a
+  pull request.
+* **The confirmation prompt is edited.** It turns into the progress and the result of that
+  change. A script that waits for a new comment with the result must read the
+  [registry](HOSTED.md#config0-facing-contract). The JSON block keeps its fields.
+* **Open prompts keep working.** A prompt from the earlier version can still be confirmed
+  until it expires. Its result is a new comment.
+* **Upgrade the console on operator machines too.** The new registry fields are optional.
+
+To go back, install the earlier commit under a new key and replan. Remove any required
+folder check from the branch rules first, because the earlier version does not post it.
+
 ## Remove only this controller
 
 Disable the webhook, stop API submissions and drain all runs. Reconcile uncertain

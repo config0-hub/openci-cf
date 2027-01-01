@@ -16,7 +16,7 @@ Config0 platform adoption remains separate work.
 | Registry and pipeline | Conditional DynamoDB writes, target locks, comment IDs, registry GSI and intent tokens. Standard Step Functions Map for concurrent previews. One ordered mutation per fresh whole-pipeline plan. |
 | Intent and execution | One-hour plan lifetime, ten-minute token and 15/60 second minimum grace. Role-bound engine dispatch via init-job for reads and direct CodeBuild machine for mutations. S3 polling with single-step verification. No wake callback. |
 | Reports and drift | Stack status, selected key names and native drift answer. No output values or raw logs in comments. |
-| Result comments | Outcome first, with counts and entries from the native change set. Warning when an unmerged PR last applied the stack. No property values. See [the differences](HOSTED.md#differences-from-openci-terraform). |
+| Result comments | Outcome first, with counts and entries from the native change set. Warning when an unmerged PR last applied the stack. One comment follows each confirmed change. Optional commit status for each previewed folder. No property values. See [the differences](HOSTED.md#differences-from-openci-terraform). |
 
 ## Single-host CLI scope
 
