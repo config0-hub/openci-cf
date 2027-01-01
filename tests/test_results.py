@@ -585,7 +585,7 @@ def test_busy_target_says_wait_then_recover(host):
     h.run("cf plan " + FOLDER, "failed")
     text = h.comments[-1]
     assert text.startswith(f"### ⏸️ Preview skipped for `{FOLDER}`. Target busy")
-    assert "Nothing was queued" in text and owner in text and "Wait for that run" in text
+    assert "Nothing was queued" in text and owner in text and "wait for that run" in text
     assert "Do not resubmit" not in text
     h.run_id = owner
     h.step("abort")

@@ -5,6 +5,7 @@ import os
 import re
 import time
 import uuid
+from functools import cache
 from http.client import HTTPException
 from subprocess import SubprocessError
 
@@ -14,7 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from ..cloudformation import WORKER_ERRORS, Failure, require, validate_identity
 from ..engine import ResourceRefused
 from . import gates, transport
-from .github import COMMENT_LIMIT, READ_ERRORS, GitHub, Unreadable, digest
+from .github import COMMENT_LIMIT, CONTROLLER_SECONDS, READ_ERRORS, GitHub, Unreadable, digest
 from .registry import Conflict, Registry, TargetBusy, folder_key, registration
 from .report import (
     INTERRUPTED_EARLY,
@@ -39,8 +40,6 @@ REGISTRY_ERRORS = (Conflict, BotoCoreError, ClientError)
 # A comment or status is never worth a run. This also covers answers of an unexpected shape.
 NOTICE_ERRORS = (*COMMENT_ERRORS, *REGISTRY_ERRORS, LookupError, TypeError, AttributeError)
 NOTICES_KEPT = 100
-NOTICE_TRIES = 5
-NOTICE_SECONDS = 60
 
 
 def registered(git, run):
@@ -115,6 +114,7 @@ def prepare(db, git, run):
         try:
             revisions[name] = db.lock(run, identities[name])["revision"]
         except TargetBusy as exc:
+            revisions[name] = exc.revision
             for other in names:
                 if other not in revisions:
                     target = db.get("stack#" + identities[other]) or {}
@@ -123,7 +123,7 @@ def prepare(db, git, run):
             if intent:
                 run["busy"].update(token_state(db, intent))
             if run["action"] in gates.GRACE:
-                run["busy"].update(change_gate(git, run))
+                run["busy"].update(change_gate(db, git, run))
             raise
     if run["action"] in gates.GRACE:
         folder, _, _, source = check_mutation(db, git, run, intent, True)
@@ -163,10 +163,37 @@ def token_state(db, intent):
     return {"confirm_state": state, "confirm_until": latest["expires_at"]}
 
 
-def change_gate(git, run):
+def completed(db, git, run, steps):
+    """Count the leading steps that are complete, or return None if that cannot be told now.
+
+    Display only, predecessors decides.
+    """
+    if run["busy"].get("action") in gates.GRACE:
+        return None  # The running change can complete an earlier step or undo one.
+    prefix = []
+    for name in run["selection"][:steps]:
+        target = db.get("stack#" + run["identities"][name]) or {}
+        previous = gates.confirmed(db, run, name, target, prefix)
+        if not previous:
+            break
+        try:
+            cfg = resolve(git, run, name)
+        except (*READ_ERRORS, yaml.YAMLError):
+            return None
+        if not gates.unaltered(db, run, name, target, cfg, previous):
+            break
+        prefix.append(previous["run_id"])
+    return len(prefix)
+
+
+def change_gate(db, git, run):
     """Name a gate that would refuse this change if it were asked for again. Display only."""
-    first = run["checkpoint"].get("step_index", 1) - 1
-    found = {}
+    first, found = run["checkpoint"].get("step_index", 1) - 1, {}
+    ready = completed(db, git, run, first) if first else first
+    if ready != first:
+        # An earlier step comes first. Only a new preview can tell which one.
+        found = {"change_unchecked": True}
+        first = first if ready is None else ready
     # A pipeline step needs its own gate and the gate of every later step.
     for name in run["selection"][first:]:
         request = {"action": gates.PREVIEW[run["action"]], "folder": name}
@@ -261,6 +288,7 @@ def submit(db, git, run, folder):
         target.pop("mutation_run_id", None)
     else:
         verify(git, run)
+        run["head_checked"] = True  # Not saved here. A rejected folder takes it over.
         cfg = resolve(git, run, folder)
         target = db.owned(run, cfg["identity"])
         if action in ("plan", "plan_destroy"):
@@ -514,7 +542,7 @@ def publish_checks(db, git, run, rows):
         missing = git.statuses(run["commit_hash"], sendable(db, run, items))
         if missing:
             logger.warning("Could not post every commit status for run %s", run["run_id"])
-            run.update(checks_missing=missing)
+            run.update(checks_missing=list(missing), checks_causes=sorted(set(missing.values())))
     except NOTICE_ERRORS:
         logger.warning("Could not report commit statuses for run %s", run["run_id"])
 
@@ -529,113 +557,151 @@ def notice_key(run):
     return "notice#" + digest(target)
 
 
-def amend_notices(db, run, change):
-    """Change the saved notices. Another run can write them in between, so look again."""
+def amend_notices(db, git, run, change):
+    """Change the saved notices. A conflict means that another run wrote them first, so look again."""
     key = notice_key(run)
-    for _ in range(NOTICE_TRIES):
+    while True:
         row = db.get(key) or {"pk": key, "sk": "meta"}
-        saved = row.get("skipped", [])
-        skipped = change(saved)
-        if skipped == saved:
+        changed = change(row)
+        if changed == row:
             return
         try:
-            return db.put(dict(row, skipped=skipped))
+            return db.put(changed)
         except Conflict:
-            continue
-    raise Conflict
+            if not git.spare():
+                raise
 
 
-def replaces(run, skipped, name, row):
+def replaces(run, freed, skipped, name, row):
     """Tell whether this run's result for one folder stands in for a skipped preview of it."""
+    seen = skipped.get("target_revisions", {}).get(name)
+    # The folder has to become free after the skipped run looked. An earlier result answers nothing.
+    if freed is None or seen is None or freed <= seen:
+        return False
     # An unknown result keeps the lock, and the notice says how to recover it.
     if not row or uncertain(row):
         return False
     if run["commit_hash"] == skipped["commit_hash"] or run["created_at"] > skipped["created_at"]:
         return True
     # An older commit's late result says nothing about a newer commit that was skipped. Within one second
-    # the order of the locks decides. Only a job that was prepared after its lock proves the head again.
+    # the order of the locks decides. Only a folder that passed the head check after its lock counts.
     return (
         run["created_at"] == skipped["created_at"]
-        and "execution_id" in row
+        and ("execution_id" in row or row.get("head_checked") is True)
         and reached_after(run, skipped, name)
     )
 
 
-def retire(db, git, run):
-    """Mark earlier skipped notices as out of date once this run posted a result for their folders."""
-    saved = db.get(notice_key(run)) if run.get("jobs") and run.get("result_comment_id") else None
-    if not saved:
-        return
-    results = {name: db.get(run["pk"], folder_key(name)) for name in run["jobs"]}
-    deadline = time.time() + NOTICE_SECONDS
-    closed, failed, left = set(), set(), {}
-    for notice in saved.get("skipped", []):
-        if time.time() > deadline:
-            break  # The next result continues with the rest.
-        run_id = notice["run_id"]
-        skipped = db.get("run#" + run_id)
-        if not skipped:
-            closed.add(run_id)
-            continue
-        names = skipped["selection"]
-        waiting = [
-            n for n in notice["left"] if not replaces(run, skipped, names[n], results.get(names[n]))
-        ]
-        if waiting:
-            left[run_id] = waiting
-            continue
-        try:
-            git.edit(skipped["result_comment_id"], outdated(skipped, run["result_comment_id"]))
-            closed.add(run_id)
-        except COMMENT_ERRORS:
-            logger.warning("Could not update a skipped notice for run %s", run["run_id"])
-            failed.add(run_id)
+def answered(run, rows, freed, skipped, known):
+    """Put this run's comment ID next to each folder of a skipped preview that it has a result for."""
+    free = dict(zip(run["jobs"], freed, strict=True))
+    return [
+        run["result_comment_id"] if replaces(run, free.get(name), skipped, name, rows.get(name)) else old
+        for name, old in zip(skipped["selection"], known, strict=True)
+    ]
 
-    def keep(notices):
-        kept_notices = [
-            dict(item, left=[n for n in item["left"] if n in left.get(item["run_id"], item["left"])])
-            for item in notices
-            if item["run_id"] not in closed
-        ]
-        # Comments that refuse an edit go last, so they cannot use up the time of the others.
-        return sorted(kept_notices, key=lambda item: item["run_id"] in failed)
 
-    amend_notices(db, run, keep)
+def retire(db, git, run, freed):
+    """Save this result for the skipped notices it answers, and for one that is not saved yet.
+
+    Every change starts from the latest saved row. So of two results, the later one sees both.
+    """
+    rows = {name: db.get(run["pk"], folder_key(name)) for name in run["jobs"]}
+    freed = [freed.get(name) for name in run["jobs"]]
+    earlier = cache(lambda run_id: db.get("run#" + run_id))
+
+    def record(row):
+        now = int(time.time())
+        skipped = [
+            dict(item, results=answered(run, rows, freed, earlier(item["run_id"]), item["results"]))
+            for item in row.get("skipped", [])
+            if earlier(item["run_id"])
+        ]
+        # A skipped preview saves its notice in the same invocation that found the folder busy.
+        recent = [
+            item
+            for item in row.get("recent", [])
+            if item["at"] >= now - CONTROLLER_SECONDS and item["run_id"] != run["run_id"]
+        ]
+        recent.append({"run_id": run["run_id"], "at": now, "freed": freed})
+        return dict(row, skipped=skipped, recent=recent[-NOTICES_KEPT:])
+
+    amend_notices(db, git, run, record)
 
 
 def remember(db, git, run):
-    """Save a skipped notice until a result replaces it. The skipped run has its comment and folders."""
-    notice = {"run_id": run["run_id"], "left": list(range(len(run["selection"])))}
+    """Save a skipped notice until every folder has a result. Some can have arrived in the meantime."""
     dropped = []
+    earlier = cache(lambda *key: db.get(*key))
 
-    def add(notices):
-        dropped[:] = notices[: -NOTICES_KEPT + 1]
-        return [*notices[-NOTICES_KEPT + 1 :], notice]
+    def add(row):
+        results = [None] * len(run["selection"])
+        for item in row.get("recent", []):
+            other = earlier("run#" + item["run_id"])
+            if other:
+                rows = {
+                    name: earlier(other["pk"], folder_key(name))
+                    for name in other["jobs"]
+                    if name in run["selection"]
+                }
+                results = answered(other, rows, item["freed"], run, results)
+        saved = [item for item in row.get("skipped", []) if item["run_id"] != run["run_id"]]
+        dropped[:] = saved[: -NOTICES_KEPT + 1]
+        notice = {"run_id": run["run_id"], "results": results}
+        return dict(row, skipped=[*saved[-NOTICES_KEPT + 1 :], notice])
 
-    amend_notices(db, run, add)
+    amend_notices(db, git, run, add)
     for item in dropped:
         # The record is full. Close the oldest notice instead of leaving it as if it were current.
-        skipped = db.get("run#" + item["run_id"])
-        try:
-            if skipped:
-                git.edit(skipped["result_comment_id"], outdated(skipped))
-        except COMMENT_ERRORS:
-            logger.warning("Could not close the oldest skipped notice for run %s", run["run_id"])
+        if git.spare():
+            correct(db, git, run, item)
 
 
-def notices(db, git, run):
-    """Remember a skipped notice, or retire the ones this result replaces."""
+def correct(db, git, run, item):
+    """Edit one skipped notice. Return whether nothing is left to do for it."""
+    skipped = db.get("run#" + item["run_id"])
+    if not skipped:
+        return True
+    try:
+        git.edit(skipped["result_comment_id"], outdated(skipped, item["results"]))
+        return True
+    except COMMENT_ERRORS:
+        logger.warning("Could not update a skipped notice for run %s", run["run_id"])
+        return False
+
+
+def close_notices(db, git, run):
+    """Edit the notices that have a result for every folder, also those an earlier run left behind."""
+    saved = db.get(notice_key(run)) or {}
+    closed, failed = set(), set()
+    for item in saved.get("skipped", []):
+        if None in item["results"]:
+            continue
+        if not git.spare():
+            break  # They stay saved with their results. The next preview continues.
+        (closed if correct(db, git, run, item) else failed).add(item["run_id"])
+
+    def drop(row):
+        rest = [item for item in row.get("skipped", []) if item["run_id"] not in closed]
+        # Comments that refuse an edit go last, so they cannot use up the time of the others.
+        return dict(row, skipped=sorted(rest, key=lambda item: item["run_id"] in failed))
+
+    if closed or failed:
+        amend_notices(db, git, run, drop)
+
+
+def notices(db, git, run, freed):
+    """Remember a skipped notice, or save a result for the notices it replaces. Then edit those."""
     if run["action"] in gates.GRACE or not run.get("result_comment_id") or not registered(git, run):
         return
     try:
-        if not run.get("busy"):
-            return retire(db, git, run)
-        remember(db, git, run)
-        # The holder can post its result while this notice is on its way.
-        holder = db.get("run#" + run["busy"]["run_id"])
-        same = holder and all(holder.get(k) == run[k] for k in ("action", "notification_target"))
-        if same and holder["status"] in TERMINAL:
-            retire(db, git, holder)
+        if run.get("busy"):
+            remember(db, git, run)
+        elif run.get("jobs"):
+            retire(db, git, run, freed)
+        else:
+            return
+        close_notices(db, git, run)
     except NOTICE_ERRORS:
         logger.warning("Could not update skipped notices for run %s", run["run_id"])
 
@@ -660,10 +726,19 @@ def settle(git, run, rows, posted):
     else:
         result = "See the result comment for this run."
     if run.get("checks_missing"):
-        result += (
-            " GitHub did not confirm every commit status. The service's token may lack write access to "
-            "commit statuses."
-        )
+        causes = run.get("checks_causes", [])
+        if "refused" in causes:
+            result += (
+                " GitHub did not confirm every commit status. It refused the service's token, which may "
+                "lack write access to commit statuses."
+            )
+        elif "unconfirmed" in causes:
+            result += " GitHub did not confirm every commit status. Preview again to send them again."
+        if "no_time" in causes:
+            result += (
+                " The service ran out of time before it sent every commit status, so an earlier one can "
+                "still show. Preview again. With several folders, use fewer at a time."
+            )
     ending = f", status `{run['status']}`" if change else ""
     text = f"{NAMES[run['action']]} ended · run `{run['run_id']}`{ending}. {result}"
     for comment_id in earlier:
@@ -769,11 +844,11 @@ def finish(db, git, run, failure=None, *, interrupted=False):
         publish_checks(db, git, run, rows)
     if not confirmed or run.get("notification_failed"):
         db.put(run)
-    released = release(db, run)
+    freed = unlock(db, run)
     if git and run["ingress_source"] == "github":
         settle(git, run, rows, posted)
-        notices(db, git, run)
-    return released
+        notices(db, git, run, freed)
+    return {}
 
 
 def interruption(db, git, run, rows):
@@ -798,12 +873,12 @@ def interruption(db, git, run, rows):
         return False
 
 
-def abort(db, run, notify):
+def abort(db, run, notify, context):
     # Fence late submissions before any external call. EventBridge has registry access only.
     result = finish(db, None, run, interrupted=True)
     if notify and run["ingress_source"] == "github":
         try:
-            git = GitHub(registration())
+            git = GitHub(registration(), context)
             if registered(git, run):
                 rows = [db.get(run["pk"], folder_key(name)) for name in run.get("jobs", [])]
                 # Finish may have posted before it stopped. Correct that result, never post another.
@@ -818,7 +893,9 @@ def abort(db, run, notify):
     return result
 
 
-def release(db, run):
+def unlock(db, run):
+    """Let go of this run's folders. Return the revision at which each one became free."""
+    freed = {}
     # Hold an ambiguous submission until operator reconciliation. Never unlock a different owner.
     for name, identity_value in run.get("identities", {}).items():
         target = db.get("stack#" + identity_value)
@@ -829,10 +906,16 @@ def release(db, run):
             continue
         del target["owner"]
         db.put(target)
+        freed[name] = target["revision"]
+    return freed
+
+
+def release(db, run):
+    unlock(db, run)
     return {}
 
 
-def task(event):
+def task(event, context):
     db = Registry()
     run = db.get("run#" + event["run_id"])
     phase = event["phase"]
@@ -841,12 +924,12 @@ def task(event):
     git = None
     try:
         if phase in ("abort", "finalize"):
-            return abort(db, run, phase == "abort")
+            return abort(db, run, phase == "abort", context)
         if phase in ("poll", "submit"):
             require(run["status"] == "running" and event["folder"] in run["jobs"], "Invalid task")
         if phase == "poll":
             return poll(db, run, event["folder"])
-        git = GitHub(registration())
+        git = GitHub(registration(), context)
         if phase == "prepare":
             return prepare(db, git, run)
         if phase == "submit":
@@ -879,6 +962,8 @@ def task(event):
             row["reason"] = "Submission unconfirmed"
         elif isinstance(exc, (Failure, Unreadable)):
             row["reason"] = str(exc)
+        if run.get("head_checked"):
+            row["head_checked"] = True
         row["failure_stage"] = phase
         row["status"] = (
             "failed"
@@ -909,7 +994,7 @@ def finalize_event(event, context):
 
 def handler(event, context):
     try:
-        return task(event)
+        return task(event, context)
     except WORKER_ERRORS + (Conflict, HTTPException, SubprocessError, yaml.YAMLError):
         # Avoid Lambda exception rendering of untrusted inputs and AWS messages.
         raise RuntimeError("openci-cf workflow task failed") from None

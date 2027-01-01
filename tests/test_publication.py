@@ -3,6 +3,8 @@
 import json
 import re
 from http.client import IncompleteRead
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import ACCOUNT, DATA, REGION
@@ -583,6 +585,77 @@ def test_busy_pipeline_step_names_a_closed_later_step(host):
     assert "cf apply pipeline" not in h.comments[-1]
 
 
+@pytest.fixture
+def stepped(host):
+    """A pipeline of two folders. Return a function that gives the folder of a step."""
+    other(host)
+    existing(host, host.stack, host.second)
+    host.pipeline = {"steps": [{"folder": FOLDER}, {"folder": "other"}]}
+    return lambda action, step: [FOLDER, "other"][step - 1 if action == "apply" else 2 - step]
+
+
+def pipeline_commands(action):
+    preview = f"cf plan {'--destroy ' if action == 'destroy' else ''}pipeline demo"
+    return preview, f"cf {action} pipeline demo step "
+
+
+@pytest.mark.parametrize("closed", [True, False])
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_busy_step_never_skips_a_missing_earlier_step(host, stepped, action, closed):
+    h, first = host, stepped(action, 1)
+    preview, change = pipeline_commands(action)
+    if closed:
+        h.settings["targets"][first][action] = False
+    owner = occupy(h)
+    h.run(change + "2", "failed")
+    text = h.comments[-1]
+    assert "Target busy" in text and change not in text and f"`{preview}`" in text
+    blocked = f"does not allow {action} for `{first}`"
+    assert (blocked in text) == closed
+    assert ("says whether the change can be requested" in text) != closed
+    # The advice works. The preview names the steps that are open.
+    complete(h, owner)
+    h.run(preview)
+    guide = h.comments[-1]
+    if closed:
+        assert "Steps 1 to 1 are for review only." in guide and f"{change}1`" not in guide
+    else:
+        assert f"Start with `{change}1`" in guide
+        h.run(change + "1")
+        assert h.token()
+
+
+@pytest.mark.parametrize("state", ["complete", "changed", "last gate closed", "another change"])
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_busy_step_is_offered_only_after_proven_steps(host, stepped, action, state):
+    h, last = host, stepped(action, 2)
+    preview, change = pipeline_commands(action)
+    h.run(preview)
+    h.run(change + "1")
+    h.run(f"cf {action} confirm {h.token()}")
+    h.now += 2
+    if state == "changed":
+        h.data = dict(h.data, outputs=[])
+    if state == "last gate closed":
+        h.settings["targets"][last][action] = False
+    if state == "another change":
+        h.run(preview)
+        h.run(change + "2")
+        h.run_id = h.accept(h.hook(f"cf {action} confirm {h.token()}"))["run_id"]
+        h.step("prepare")
+        owner = h.run_id
+    else:
+        h.run_id = owner = h.accept(h.hook("cf drift " + last))["run_id"]
+        h.step("prepare")
+    h.run(change + "2", "failed")
+    text = h.comments[-1]
+    assert f"was in use by run `{owner}`" in text and f"`{preview}`" in text
+    assert (f"request the change with `{change}2`" in text) == (state == "complete")
+    assert ("For review only" in text) == (state == "last gate closed")
+    if state != "complete":
+        assert change not in text
+
+
 def test_busy_change_with_an_unreadable_config_offers_only_a_preview(host, monkeypatch):
     h = host
     existing(h)
@@ -943,7 +1016,7 @@ def test_newer_preview_waits_until_the_checks_are_sent(host, monkeypatch, folder
     first = h.run("cf plan " + ",".join(folders))
     assert [item[2] for item in h.statuses] == ["success"] * len(folders)
     # The holder is about to finish. Its reply must not ask for a recovery.
-    assert "is in use by" in replies[0] and "Do not resubmit" not in replies[0]
+    assert "was in use by" in replies[0] and "Do not resubmit" not in replies[0]
     assert all("Target busy" not in text for text in h.comments)
     assert "owner" not in h.db.get("stack#" + h.settings["targets"][last]["identity"])
     assert h.db.get("run#" + first["run_id"])["status"] == "succeeded"
@@ -991,6 +1064,91 @@ def test_failed_checks_still_free_the_folders(host, monkeypatch, error):
     assert sorted(run["checks_missing"]) == sorted([FOLDER, "other"])
     for name in (FOLDER, "other"):
         assert "owner" not in h.db.get("stack#" + h.settings["targets"][name]["identity"])
+
+
+class Countdown:
+    """The part of the Lambda context that the controller reads."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    def get_remaining_time_in_millis(self):
+        return self.seconds * 1000
+
+
+def twenty(h, monkeypatch, scenario):
+    """Publish a green check, then prepare a request for 20 folders with the green one last."""
+    existing(h)
+    names = [f"f{n}" for n in range(19)]
+    for name in names:
+        identity = f"{ACCOUNT}/{REGION}/{name}"
+        h.settings["targets"][name] = {"apply": False, "destroy": False, "identity": identity}
+    read = github.GitHub.file
+
+    def config(git, sha, path):
+        name = path.split("/")[0]
+        if name in names:
+            return json.dumps(dict(h.data, stack_name=name, timeout=900 if scenario == "busy" else 5))
+        return read(git, sha, path)
+
+    monkeypatch.setattr(github.GitHub, "file", config)
+    h.run("cf plan " + FOLDER)
+    assert h.statuses.pop()[1:3] == (PLAN, "success")
+    owner = occupy(h) if scenario == "busy" else None
+    h.invalid_ack = scenario == "unresolved"
+    return owner, "cf plan " + ",".join([*names, FOLDER])
+
+
+@pytest.mark.parametrize("scenario", ["busy", "mixed", "unresolved"])
+def test_slow_answers_do_not_cut_off_the_last_checks(host, monkeypatch, scenario):
+    h = host
+    owner, command = twenty(h, monkeypatch, scenario)
+    now, call = ticking(monkeypatch), h.github
+
+    def slow(path, body=None, *verb):
+        now[0] += 4 if path.startswith("statuses/") else 0
+        return call(path, body, *verb)
+
+    monkeypatch.setattr(h, "github", slow)
+    run = h.run(command, "infrastructure_error" if scenario == "unresolved" else "failed")
+    assert now == [80] and len(h.statuses) == 20 and "checks_missing" not in run
+    last = [state for _, name, state, _ in h.statuses if name == PLAN]
+    assert last == ["failure" if scenario == "mixed" else "error"]
+    kept = {"busy": owner, "mixed": None, "unresolved": run["run_id"]}[scenario]
+    assert h.db.get("stack#" + h.target["identity"]).get("owner") == kept
+
+
+def test_checks_stop_in_time_to_end_the_run(host, monkeypatch):
+    """The time that Lambda gives counts. The reply does not blame the token."""
+    h = host
+    other(h)
+    left, call = Countdown(300), h.github
+
+    def slow(path, body=None, *verb):
+        if path.startswith("statuses/"):
+            left.seconds -= 250
+        return call(path, body, *verb)
+
+    monkeypatch.setattr(h, "github", slow)
+    monkeypatch.setattr(
+        h,
+        "step",
+        lambda name, **extra: workflow.handler(dict(run_id=h.run_id, phase=name, **extra), left),
+    )
+    run = h.run(f"cf plan {FOLDER},other")
+    assert run["checks_missing"] == ["other"] and run["checks_causes"] == ["no_time"]
+    assert len(h.statuses) == 1 and run["review_published"] is True
+    reply = h.comments[-2]
+    assert "ran out of time" in reply and "an earlier one can still show" in reply
+    assert "token" not in reply and "did not confirm" not in reply
+    for name in (FOLDER, "other"):
+        assert "owner" not in h.db.get("stack#" + h.settings["targets"][name]["identity"])
+
+
+def test_time_limit_matches_the_deployed_controller():
+    template = Path("infra/hosted.yaml").read_text()
+    controller = template.split("  Controller:\n")[1].split("  WorkflowRole:\n")[0]
+    assert f"Timeout: {github.CONTROLLER_SECONDS}\n" in controller
 
 
 def test_lost_final_write_replaces_the_success_it_had_sent(host, monkeypatch):
@@ -1062,6 +1220,8 @@ def test_token_without_status_permission_changes_nothing_else(host, monkeypatch,
     run = h.run(f"cf plan {FOLDER},other")
     assert len(calls) == asked and sorted(run["checks_missing"]) == sorted([FOLDER, "other"])
     assert "did not confirm every commit status" in h.comments[-2]
+    assert ("token" in h.comments[-2]) == isinstance(error, github.Refused)
+    assert "ran out of time" not in h.comments[-2]
     assert "### ✅ Preview for 2 folders" in h.comments[-1] and run["review_published"] is True
     h.run("cf apply " + FOLDER)
     assert h.token()
@@ -1253,8 +1413,10 @@ def test_slow_notices_are_left_for_the_next_result(host, monkeypatch):
         notices.append(h.comments.ids[-1])
     edit = github.GitHub.edit
 
+    now = ticking(monkeypatch)
+
     def slow(git, number, text):
-        h.now += 90 if number in notices else 0
+        now[0] += 400 if number in notices else 0
         if number == notices[0] and h.run_id == owner:
             raise OSError("private")
         return edit(git, number, text)
@@ -1268,6 +1430,192 @@ def test_slow_notices_are_left_for_the_next_result(host, monkeypatch):
         assert ["ran later" in shown(h, n) for n in notices] == done
 
 
+@pytest.mark.parametrize("folders", [[FOLDER], [FOLDER, "other"]])
+def test_results_that_end_together_retire_the_notice(host, monkeypatch, folders):
+    """Each result saves its part. The later write sees both and edits the notice."""
+    h = host
+    other(h)
+    existing(h, h.stack, h.second)
+    owner = occupy(h)
+    h.run("cf plan " + ",".join(folders), "failed")
+    notice = h.comments.ids[-1]
+    complete(h, owner)
+    runs = [polled(h, name) for name in folders]
+    if len(runs) > 1:
+
+        def second():
+            h.run_id = runs[1]
+            h.step("finish")
+
+        before_notice_write(h, monkeypatch, runs[0], second)
+    h.run_id = runs[0]
+    h.step("finish")
+    text = shown(h, notice)
+    assert "ran later" in text and "Target busy" not in text
+    found = [h.db.get("run#" + run)["result_comment_id"] for run in runs]
+    assert all(f"#issuecomment-{number})" in text for number in found) and len(set(found)) == len(runs)
+    row = h.db.get(workflow.notice_key(h.db.get("run#" + runs[0])))
+    assert row["skipped"] == []
+
+
+@pytest.mark.parametrize("moment", ["before the reply", "before the save"])
+def test_result_that_overtakes_the_notice_still_retires_it(host, monkeypatch, moment):
+    """The result comes from another run than the one that held the folder, and never reached AWS."""
+    h = host
+    existing(h)
+    owner = occupy(h)
+    pending = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    valid, done = h.data, []
+
+    def overtake():
+        complete(h, owner)
+        h.data = dict(valid, timeout=5)
+        done.append(h.run("cf plan " + FOLDER, "failed")["result_comment_id"])
+
+    if moment == "before the save":
+        before_notice_write(h, monkeypatch, pending, overtake)
+    else:
+        call = h.github
+
+        def reply(path, body=None, *verb):
+            if path == "issues/7/comments" and "Target busy" in body["body"] and not done:
+                overtake()
+                h.run_id = pending
+            return call(path, body, *verb)
+
+        monkeypatch.setattr(h, "github", reply)
+    h.run_id = pending
+    h.step("prepare")
+    notice = h.db.get("run#" + pending)["result_comment_id"]
+    assert done and f"#issuecomment-{done[0]})" in shown(h, notice)
+    assert "Target busy" not in shown(h, notice)
+
+
+def test_result_from_before_the_skip_does_not_retire_a_notice(host):
+    h = host
+    existing(h)
+    h.run("cf plan " + FOLDER)
+    owner = occupy(h)
+    h.run("cf plan " + FOLDER, "failed")
+    notice = h.comments.ids[-1]
+    assert "Target busy" in shown(h, notice)
+    complete(h, owner)
+    assert "Target busy" in shown(h, notice)
+    h.run("cf plan " + FOLDER)
+    assert "ran later" in shown(h, notice)
+
+
+def test_notice_survives_many_other_writers(host, monkeypatch):
+    h = host
+    existing(h)
+    command = "cf plan " + FOLDER
+    owner = occupy(h, command)
+    first, put, others = h.accept(h.hook(command))["run_id"], registry.Registry.put, []
+
+    def contested(db, row, **kwargs):
+        if h.run_id == first and row["pk"].startswith("notice#") and len(others) < 12:
+            others.append(h.run(command, "failed")["run_id"])
+            h.run_id = first
+        return put(db, row, **kwargs)
+
+    monkeypatch.setattr(registry.Registry, "put", contested)
+    h.run_id = first
+    h.step("prepare")
+    complete(h, owner)
+    assert len(others) == 12
+    row = h.db.get(workflow.notice_key(h.db.get("run#" + first)))
+    assert row["skipped"] == []
+    for run in (first, *others):
+        assert "ran later" in shown(h, h.db.get("run#" + run)["result_comment_id"])
+
+
+def test_notice_that_was_never_saved_stays_true(host, monkeypatch):
+    """Without a saved notice nothing edits the comment again, so it must not ask for a wait as if it
+    were still needed."""
+    h = host
+    existing(h)
+    owner = occupy(h, "cf plan " + FOLDER)
+    now, put = ticking(monkeypatch), registry.Registry.put
+
+    def lost(db, row, **kwargs):
+        if row["pk"].startswith("notice#") and h.run_id != owner:
+            now[0] += 100
+            raise Conflict
+        return put(db, row, **kwargs)
+
+    monkeypatch.setattr(registry.Registry, "put", lost)
+    run = h.run("cf plan " + FOLDER, "failed")
+    notice = h.comments.ids[-1]
+    complete(h, owner)
+    text = shown(h, notice)
+    asked = f"this request from {gates.moment(run['created_at'])} for commit `{SHA[:7]}` did not run"
+    assert f"was in use by run `{owner}`" in text and asked in text and "is in use" not in text
+    assert f"If there is none for `{FOLDER}`, wait for that run's result, then comment" in text
+    assert "owner" not in h.db.get("stack#" + h.target["identity"])
+
+
+def test_slow_edits_of_many_notices_fit_one_result(host, monkeypatch):
+    h = host
+    existing(h)
+    owner, notices = occupy(h, "cf plan " + FOLDER), []
+    for _ in range(10):
+        notices.append(h.run("cf plan " + FOLDER, "failed")["result_comment_id"])
+    now, edit = ticking(monkeypatch), github.GitHub.edit
+
+    def slow(git, number, text):
+        assert number not in notices or "owner" not in h.db.get("stack#" + h.target["identity"])
+        now[0] += 7
+        return edit(git, number, text)
+
+    monkeypatch.setattr(github.GitHub, "edit", slow)
+    complete(h, owner)
+    assert now[0] > 70 and all("ran later" in shown(h, number) for number in notices)
+
+
+def test_late_result_of_an_older_commit_does_not_answer_for_a_newer_one(host, monkeypatch):
+    """The older run ends while the notice is on its way."""
+    h = host
+    existing(h)
+    owner = occupy(h, "cf plan " + FOLDER)
+    h.head = NEXT
+    pending = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    before_notice_write(h, monkeypatch, pending, lambda: complete(h, owner))
+    h.run_id = pending
+    h.step("prepare")
+    assert "Target busy" in shown(h, h.db.get("run#" + pending)["result_comment_id"])
+
+
+def ticking(monkeypatch):
+    """Replace the controller's clock. Return its seconds in a list that a test can move."""
+    now = [0]
+    monkeypatch.setattr(github, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
+
+
+def polled(h, folder):
+    """Bring a preview to the point where only Finish is missing."""
+    h.run_id = h.accept(h.hook("cf plan " + folder))["run_id"]
+    h.step("prepare")
+    h.step("submit", folder=folder)
+    h.engine(h.requests[-1])
+    h.step("poll", folder=folder)
+    return h.run_id
+
+
+def before_notice_write(h, monkeypatch, run_id, act):
+    """Act once between this run's read of the saved notices and its write."""
+    put, done = registry.Registry.put, []
+
+    def raced(db, row, **kwargs):
+        if h.run_id == run_id and row["pk"].startswith("notice#") and not done:
+            done.append(True)
+            act()
+            h.run_id = run_id
+        return put(db, row, **kwargs)
+
+    monkeypatch.setattr(registry.Registry, "put", raced)
+
+
 @pytest.fixture
 def still(host, monkeypatch):
     """Every run of this test is created within the same second."""
@@ -1276,7 +1624,7 @@ def still(host, monkeypatch):
     return host
 
 
-@pytest.mark.parametrize("outcome", ["succeeded", "moved", "unresolved"])
+@pytest.mark.parametrize("outcome", ["succeeded", "rejected", "moved", "unresolved"])
 def test_newer_commit_of_the_same_second_retires_a_notice(still, outcome):
     h = still
     existing(h)
@@ -1289,13 +1637,15 @@ def test_newer_commit_of_the_same_second_retires_a_notice(still, outcome):
     h.step("prepare")
     if outcome == "moved":
         h.head = "c" * 40
+    if outcome == "rejected":  # Its config is refused after the head was checked. No job is sent.
+        h.data = dict(h.data, timeout=5)
     h.invalid_ack = outcome == "unresolved"
     if h.step("submit", folder=FOLDER)["pending"]:
         h.engine(h.requests[-1])
         h.step("poll", folder=FOLDER)
     h.step("finish")
-    assert ("ran later" in shown(h, notice)) == (outcome == "succeeded")
-    assert ("Target busy" in shown(h, notice)) == (outcome != "succeeded")
+    assert ("ran later" in shown(h, notice)) == (outcome in ("succeeded", "rejected"))
+    assert ("Target busy" in shown(h, notice)) == (outcome in ("moved", "unresolved"))
 
 
 def test_older_commit_of_the_same_second_retires_no_newer_notice(still):

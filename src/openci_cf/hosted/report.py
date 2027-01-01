@@ -359,12 +359,23 @@ def removed(names):
     )
 
 
-def outdated(run, comment_id=None):
-    """Replace a skipped run's notice once a later result covers its folders, or close it without one."""
+def outdated(run, results):
+    """Replace a skipped run's notice once later results cover its folders, or close it without them.
+
+    The results are comment IDs in the order of the run's folders. None means that there is none yet.
+    """
     name, folders = NAMES[run["action"]], capped(run["selection"])
-    if comment_id:
-        url = link(run["repo_name"], run["notification_target"]["pr_number"], comment_id)
-        text = f"{name} was skipped here, and ran later for {folders}. [See the result]({url})."
+    if None not in results:
+        pr = run["notification_target"]["pr_number"]
+        urls = [link(run["repo_name"], pr, comment_id) for comment_id in results]
+        if len(set(urls)) == 1:
+            text = f"{name} was skipped here, and ran later for {folders}. [See the result]({urls[0]})."
+        else:
+            listed_results = ", ".join(
+                f"{code(folder)} ([result]({url}))"
+                for folder, url in zip(run["selection"], urls, strict=True)
+            )
+            text = f"{name} was skipped here, and ran later for {listed_results}."
     else:
         text = (
             f"{name} was skipped here for {folders}. Nothing was queued, and this notice is no longer "
@@ -414,7 +425,7 @@ def verdict(run, row, mixed):
     if run.get("busy"):
         folder = run["busy"]["folder"]
         if run["busy"]["active"]:
-            return "error", f"{name} skipped. {folder} is in use by another run"
+            return "error", f"{name} skipped. {folder} was in use by another run"
         return "error", f"{name} skipped. Do not resubmit. An unresolved run still locks {folder}"
     if row and row["status"] != "succeeded":
         state = "failure" if row["status"] == "failed" else "error"
@@ -587,7 +598,11 @@ def token_note(busy):
 def after_busy(run, busy):
     """Say that nothing started, who holds the folder and how to ask again."""
     place = code(busy["folder"])
-    unused = "No change was made. " if run["action"] in GRACE else ""
+    change = run["action"] in GRACE
+    unused = "No change was made. " if change else ""
+    # Nothing may ever edit this comment again. So it describes one moment and stays true.
+    asked = f"this request from {moment(run['created_at'])} for commit `{run['commit_hash'][:7]}`"
+    halted = f"so {asked} did not {'start' if change else 'run'}."
     if "confirm" in run:
         unused = token_note(busy)
         if busy.get("confirm_state") != "used":
@@ -599,25 +614,29 @@ def after_busy(run, busy):
             f"{plain(busy['change_blocked'])}. An operator or a config change has to allow it."
         )
     if not busy["active"]:
+        later = (
+            "" if change else f" A later result for {place} on this pull request replaces this notice."
+        )
         return (
-            f"{unused}Nothing was queued. {place} is still locked by run `{busy['run_id']}`."
-            + RECONCILE
-            + blocked
+            f"{unused}Nothing was queued. {place} was still locked by run `{busy['run_id']}`, which had "
+            f"already ended, {halted}{RECONCILE}{later}{blocked}"
         )
     holder = f"run `{busy['run_id']}`"
     if busy.get("action") in NAMES:
         number = busy.get("pr_number")
         source = f"from [PR #{number}](https://github.com/{run['repo_name']}/pull/{number})"
         holder += f" ({NAMES[busy['action']].lower()} {source if number else 'outside a pull request'})"
-    text = (
-        f"{unused}Nothing was queued. {place} is in use by {holder}, which holds its lock. "
-        "Wait for that run's result"
-    )
+    text = f"{unused}Nothing was queued. {place} was in use by {holder}, which held its lock, {halted}"
+    if not change:
+        which = place if len(run["selection"]) == 1 else "every folder of this request"
+        return (
+            f"{text} Look for a later result on this pull request first. If there is none for {which}, "
+            f"wait for that run's result, then comment `{read_command(run)}`."
+        )
+    text += " Wait for that run's result"
     if busy.get("confirm_state") == "used":
         return text + "." + blocked
     text += f", then comment `{read_command(run)}`"
-    if run["action"] not in GRACE:
-        return text + "."
     if blocked:
         return text + " to review again." + blocked
     if busy.get("change_unchecked"):

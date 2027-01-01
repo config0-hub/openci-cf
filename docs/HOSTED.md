@@ -448,6 +448,9 @@ gets a new comment, so the pull request keeps its history.
 * If a setting blocks the change, the busy reply says "For review only", names the setting
   and does not suggest the command. If the folder's config cannot be read at that moment, the
   reply suggests only a new preview.
+* A busy pipeline step is suggested again only if every earlier step is complete at that moment.
+  If one is missing, or another apply or destroy is running, the reply suggests only a new preview of
+  the pipeline. That preview says which steps are open.
 * If an accepted change stops before its job starts, for example because the approval was
   withdrawn during the wait, the comment says "not started". It keeps the account, the stack
   and what was approved, apart from the outcome.
@@ -493,9 +496,12 @@ name ends with a short suffix.
   preview of the same commit starts, the check shows the earlier result until the new one ends.
 * A preview sends its checks before it lets go of its folders, so a newer preview of the folder
   can only report after it. The one exception is a check whose answer was lost, which GitHub
-  could still save late. This can hold the folders for about a minute longer if GitHub
-  does not answer. A command in that time finds them in use. If the checks fail, the folders are
-  released all the same.
+  could still save late. So the folders are held until the last check is sent. This is normally a
+  few seconds. If GitHub does not answer, 20 folders can take several minutes. A command in that time
+  finds them in use. If the checks fail, the folders are released all the same.
+* The service sends checks for as long as its controller has time. The controller stops after eight
+  minutes, and the service keeps the last 90 seconds to save the run and release the folders. Checks
+  that did not fit are not sent later.
 
 Some previews post no check. An earlier check for the same commit then stays as it was, even
 if it is green. It describes the earlier preview, not the one that failed.
@@ -509,7 +515,13 @@ if it is green. It describes the earlier preview, not the one that failed.
 | The same preview is already running. | Wait. The running one posts the check. |
 | The run was stopped from outside. If it was sending its checks at that moment, a green one can remain. | Check the run in the registry. Preview again once it is resolved. |
 | The preview was started through the API and not from the pull request. | Comment `cf plan FOLDER` on the pull request. |
-| GitHub did not accept the status. | The "accepted" comment says so. A preview refused before that comment, for example for a busy folder, records it only in `checks_missing`. Check the token's permission, then preview again. |
+| GitHub refused the token. | The "accepted" comment says so. Check the token's permission, then preview again. |
+| GitHub did not confirm the status. | The "accepted" comment says so. Preview again. |
+| The controller ran out of time before it sent every check. | The "accepted" comment says so. This has nothing to do with the token. Preview again, with fewer folders at a time if there are several. |
+
+A preview refused before the "accepted" comment, for example for a busy folder, records a missing
+check only in the registry. `checks_missing` lists the folders and `checks_causes` says why, with
+`refused`, `unconfirmed` or `no_time`.
 
 If the same preview was stopped and its result is unresolved, it still holds the folder. A
 new preview is refused and its check is red. Do not resubmit. Follow
@@ -520,8 +532,7 @@ always check it.
 
 To turn the checks on, give the service's GitHub token **Commit statuses: write** for this
 repository. Nothing else changes. Without the permission GitHub refuses the check, previews
-work as before, and the "accepted" comment says that the status was not confirmed. The run
-records the folders in `checks_missing`.
+work as before, and the "accepted" comment says that GitHub refused the token.
 
 You can make a check required in the branch rules. **Require a folder's check only if every
 pull request previews that folder.** A pull request that never previews the folder has no
@@ -530,15 +541,23 @@ destroy keep their own gates, which do not read these checks.
 
 ### Skipped previews
 
-A preview that was skipped for a busy folder leaves a notice. When a later preview on the
-same pull request posts a result for every folder in the notice, the notice is edited to
-link to that result. A result for an older commit does not count, and neither does an
-unresolved one. The notice keeps its warning about a removed config. Notices from other
-pull requests are not touched, and a preview never changes the notice of a destroy preview.
+A preview that was skipped for a busy folder leaves a notice. It gives the time and the commit of
+the request and the run that held the folder then. It asks you to look for a later result first,
+so it stays true even if it is never edited.
+
+When later previews on the same pull request have posted a result for every folder in the notice,
+the notice is edited to link to them. If the folders got their results from different previews,
+each folder has its own link. A failed preview is a result as well, for example one with a config
+error. A result for an older commit does not count, and neither does an unresolved one or one from
+before the skip. The notice keeps its warning about a removed config. Notices from other
+pull requests are not touched, and a preview never changes the notice of a destroy preview. Drift
+checks and stack reports that were skipped work the same way.
 
 If two commits are previewed within the same second, the order in which the runs reached the
-folder decides which one is newer. An edit that fails, or that does not fit in the time for one
-result, is tried again after the next result.
+folder decides which one is newer. Edits use the time that the controller has left. An edit that
+fails or does not fit is tried again after the next preview of the same kind. Without one, the
+notice stays as it was. It also stays if the workflow is stopped from outside, or if the registry did
+not save the notice.
 
 The service follows up to 100 open notices for each pull request and kind of preview. When
 there are more, the oldest one is edited to say that it is no longer updated.
@@ -618,14 +637,15 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   Preview comments no longer contain the plan as JSON. Read it from these rows.
   No openci-tf policy checks are synthesized. Runs can also carry the optional fields
   `change_comment_id`, `replaced_comment_id`, `progress_comment_id`, `result_comment_id`,
-  `checks_missing`, `target_revisions` and `busy`. `change_comment_id` is the comment that follows a change. It
+  `checks_missing`, `checks_causes`, `target_revisions` and `busy`. `change_comment_id` is the comment that follows a change. It
   differs from the prompt if `replaced_comment_id` names the prompt, or if the prompt is from
   an earlier release. A change that succeeded has no `result_comment_id`. Its result is in
   `change_comment_id`. If that comment could not be edited at the end, the result is in a later
   comment with the same run ID, and the registry does not record which one. Take the outcome
   from `status` and the folder rows, never from a comment. A confirmed change that stopped
   before its dispatch keeps `approved` in its folder row and has no `execution_id`.
-  `notice#<digest>/meta` rows hold skipped notices and expire like runs.
+  `notice#<digest>/meta` rows hold skipped notices and the latest preview results, and expire like
+  runs.
 * For `gitops/pr_machine.py`, change the command prefix to `cf` in the openci-cf
   adapter. Match numeric `command_comment_id` exactly, with
   `notification_target.type=github_pr` and PR number. A destroy plan uses

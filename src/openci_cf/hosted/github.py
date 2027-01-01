@@ -17,10 +17,14 @@ COMMENT_LIMIT = 60000
 FILE_LIMIT = 3000
 # GitHub compares two commits with at most 300 files and does not say when it left some out.
 COMPARE_LIMIT = 300
-# Half of the controller's Lambda timeout, so slow answers still leave time for the reply.
+# The controller's Lambda timeout, see infra/hosted.yaml.
+CONTROLLER_SECONDS = 480
+# Half of it, so slow answers still leave time for the reply.
 FILE_SECONDS = 240
+# Kept free for what follows the last request: that request's own timeouts, saving the run, releasing up
+# to 20 folders and editing one comment twice.
+SPARE_SECONDS = 90
 READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
-STATUS_SECONDS = 60
 # The shortest and longest job the engine accepts, see transport.credentials.
 TIMEOUTS = (61, 3300)
 
@@ -113,11 +117,21 @@ class DataLoader(config.Loader):
 
 
 class GitHub:
-    def __init__(self, settings):
+    def __init__(self, settings, context=None):
         self.settings = settings
+        self.context = context
+        self.started = time.monotonic()
         self.repo = settings["repo"]
         self.states = {}
         require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo), "Invalid registration")
+
+    def spare(self):
+        """Tell whether the controller has time for one more optional request."""
+        if self.context:
+            left = self.context.get_remaining_time_in_millis() / 1000
+        else:
+            left = CONTROLLER_SECONDS - (time.monotonic() - self.started)
+        return left > SPARE_SECONDS
 
     def request(self, suffix, body=None, method=None):
         method = method or ("GET" if body is None else "POST")
@@ -201,18 +215,21 @@ class GitHub:
             self.request(*call)
 
     def statuses(self, sha, items):
-        """Post finished commit statuses. Return the folders whose status GitHub did not confirm."""
-        deadline = time.monotonic() + STATUS_SECONDS
-        missing = []
+        """Post finished commit statuses. Return the cause for each folder whose status is missing."""
+        missing = {}
         refused = False
         for folder, status in items:
-            try:
+            if refused:
                 # One refusal answers for the token. Any other failure says nothing about the next folder.
-                require(not refused and time.monotonic() < deadline, "Commit status skipped")
-                self.request(f"statuses/{sha}", status)
-            except READ_ERRORS as exc:
-                refused = refused or isinstance(exc, Refused)
-                missing.append(folder)
+                missing[folder] = "refused"
+            elif not self.spare():
+                missing[folder] = "no_time"
+            else:
+                try:
+                    self.request(f"statuses/{sha}", status)
+                except READ_ERRORS as exc:
+                    refused = isinstance(exc, Refused)
+                    missing[folder] = "refused" if refused else "unconfirmed"
         return missing
 
     def pull_state(self, pr):

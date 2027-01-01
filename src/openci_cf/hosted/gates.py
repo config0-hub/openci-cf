@@ -104,41 +104,50 @@ def missing_step(db, settings, run, source, configs, targets, position):
     return f"{text}, then review and {step}"
 
 
+def confirmed(db, run, name, target, prefix):
+    """Return the run that last changed this step's stack if it was confirmed after the same steps."""
+    previous_id = target.get("mutation_run_id")
+    previous = db.get("run#" + previous_id) if previous_id else None
+    credited = (
+        retained(previous)
+        and previous["status"] == "succeeded"
+        and "confirm" in previous
+        and previous["run_id"] == previous_id
+        and binding(previous) == binding(run)
+        and previous["checkpoint"] == {**run["checkpoint"], "step_index": len(prefix) + 1}
+        and previous["jobs"] == [name]
+        and previous["predecessors"] == prefix
+    )
+    return previous if credited else None
+
+
+def unaltered(db, run, name, target, cfg, previous):
+    """Tell whether the stack and its config are still what that confirmed run left."""
+    row = db.get(previous["pk"], folder_key(name))
+    return (
+        retained(row)
+        and row["status"] == "succeeded"
+        and row["pin"] == cfg["pin"]
+        and row["stack_id"] == target["arn"]
+        and row["identity"] == cfg["identity"]
+        and target.get("deleted") is (run["action"] == "destroy")
+        and not target.get("install_unconfirmed")
+        and "pending" not in target
+    )
+
+
 def predecessors(db, settings, run, source, configs, targets, index):
     """Rebuild credit from each target's latest mutation and its terminal confirmation."""
     prefix = []
     for position, name in enumerate(run["selection"][:index], 1):
         target = targets[name]
-        previous_id = target.get("mutation_run_id")
-        previous = db.get("run#" + previous_id) if previous_id else None
-        expected = {**run["checkpoint"], "step_index": position}
-        credited = (
-            retained(previous)
-            and previous["status"] == "succeeded"
-            and "confirm" in previous
-            and previous["run_id"] == previous_id
-            and binding(previous) == binding(run)
-            and previous["checkpoint"] == expected
-            and previous["jobs"] == [name]
-            and previous["predecessors"] == prefix
-        )
-        if not credited:
+        previous = confirmed(db, run, name, target, prefix)
+        if not previous:
             raise Failure(missing_step(db, settings, run, source, configs, targets, position))
         require(previous["updated_at"] < source["created_at"], "Replan after current checkpoints")
-        row = db.get(previous["pk"], folder_key(name))
-        credited = (
-            retained(row)
-            and row["status"] == "succeeded"
-            and row["pin"] == configs[name]["pin"]
-            and row["stack_id"] == target["arn"]
-            and row["identity"] == configs[name]["identity"]
-            and target.get("deleted") is (run["action"] == "destroy")
-            and not target.get("install_unconfirmed")
-            and "pending" not in target
-        )
-        if not credited:
+        if not unaltered(db, run, name, target, configs[name], previous):
             raise Failure(missing_step(db, settings, run, source, configs, targets, position))
-        prefix.append(previous_id)
+        prefix.append(previous["run_id"])
     return prefix
 
 
