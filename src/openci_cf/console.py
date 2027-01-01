@@ -120,6 +120,7 @@ def hosted_history(table_name, trigger):
         busy = run.get("busy")
         if busy:
             base.update(skipped="target_busy", busy_folder=busy["folder"], busy_run=busy["run_id"])
+            base.update({"busy_" + k: v for k, v in fields(busy, "action pr_number").items()})
         notification = run.get("notification_target", {})
         if notification.get("type") == "github_pr":
             base.update(fields(notification, "pr_number"))

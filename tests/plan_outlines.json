@@ -1,0 +1,13 @@
+[
+  {"plan": {"changes": [{"Action": "Add"}, {"Action": "Add"}, {"Action": "Remove", "PolicyAction": "Retain"}, {"Action": "Modify", "Replacement": "True"}, {"Action": "Modify", "Replacement": "Conditional"}, {"Action": "Modify", "Replacement": "False"}, {"Action": "Modify", "PolicyAction": "ReplaceAndDelete"}, {"Action": "Modify", "PolicyAction": "ReplaceAndDelete", "Replacement": "False"}, {"Action": "Modify"}], "before": {"StackStatus": "CREATE_COMPLETE"}, "action": "plan"}, "outline": "1 removal, 2 replacements, 1 conditional replacement, 3 updates, 2 additions"},
+  {"plan": {"changes": [{"Action": "Import"}, {"Action": "Dynamic"}, {"Action": "Later"}], "before": {"StackStatus": "CREATE_COMPLETE"}, "action": "plan"}, "outline": "3 other changes (effect unknown for 2)"},
+  {"plan": {"changes": [{"Action": "Modify", "Replacement": "False", "ResourceType": "AWS::CloudFormation::Stack"}], "before": {"StackStatus": "CREATE_COMPLETE"}, "action": "plan"}, "outline": "1 update. Changes inside nested stacks are not shown"},
+  {"plan": {"changes": [], "no_change": true, "before": {"StackStatus": "CREATE_COMPLETE"}, "action": "plan"}, "outline": "no changes"},
+  {"plan": {"changes": [], "no_change": false, "before": {"StackStatus": "CREATE_COMPLETE"}, "action": "plan"}, "outline": "no resource changes listed"},
+  {"plan": {"resources": [{"LogicalResourceId": "A"}], "before": {"StackStatus": "CREATE_COMPLETE"}, "action": "plan_destroy"}, "outline": "1 resource listed"},
+  {"plan": {"resources": [], "before": {"StackStatus": "CREATE_COMPLETE"}, "action": "plan_destroy"}, "outline": "0 resources listed"},
+  {"plan": {"resources": [], "before": {"StackStatus": "NOT_FOUND"}, "action": "plan_destroy"}, "outline": "the stack is already absent (NOT_FOUND), inventory not read"},
+  {"plan": {"resources": [], "before": {"StackStatus": "DELETE_COMPLETE"}, "action": "plan_destroy"}, "outline": "the stack is already absent (DELETE_COMPLETE), inventory not read"},
+  {"plan": {"resources": [], "before": {"StackStatus": "DELETE_IN_PROGRESS"}, "action": "plan_destroy"}, "outline": "stack status (DELETE_IN_PROGRESS), inventory not read"},
+  {"plan": {"resources": [], "before": {"StackStatus": "REVIEW_IN_PROGRESS"}, "action": "plan_destroy"}, "outline": "stack status (REVIEW_IN_PROGRESS), inventory not read"}
+]

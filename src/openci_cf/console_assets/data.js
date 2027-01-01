@@ -7,10 +7,25 @@ const effect=c=>c.Action==='Remove'?'removal':c.Action!=='Modify'?'':
   c.Replacement==='True'||(!Object.hasOwn(c,'Replacement')&&c.PolicyAction?.startsWith('ReplaceAnd'))?'replacement':
   c.Replacement==='Conditional'?'conditional replacement':''
 const effects=['removal','replacement','conditional replacement']
+// The pull request comments count the same kinds in the same order and words.
+const kinds=[...effects,'update','addition','other change']
+const kind=c=>effect(c)||{Add:'addition',Modify:'update'}[c.Action]||'other change'
 // CloudFormation leaves the effect of these open, for example Dynamic.
 const unclear=r=>r.changes?.filter(c=>!['Add','Modify','Remove','Import'].includes(c.Action)).length||0
 // The runner lists no resources for a stack in one of these states.
 const unread=r=>!!r.resources&&['NOT_FOUND','DELETE_COMPLETE','DELETE_IN_PROGRESS','REVIEW_IN_PROGRESS'].includes(r.before?.StackStatus)
+const absent=r=>unread(r)&&['NOT_FOUND','DELETE_COMPLETE'].includes(r.before.StackStatus)
+// One line for a change set or inventory. Mirrors review.outline, which writes the comments.
+function outline(r){
+  if(unread(r))return `${absent(r)?'the stack is already absent':'stack status'} (${r.before.StackStatus}), inventory not read`
+  if(r.resources)return plural(r.resources.length,'resource')+' listed'
+  if(!r.changes)return ''
+  const counts=kinds.map(name=>[r.changes.filter(c=>kind(c)===name).length,name]).filter(([n])=>n)
+  const text=counts.map(([n,name])=>plural(n,name)).join(', ')||(r.no_change===true?'no changes':'no resource changes listed')
+  return text+(unclear(r)?` (effect unknown for ${unclear(r)})`:'')+
+    (nestedStacks(r)?'. Changes inside nested stacks are not shown':'')
+}
+const nestedStacks=r=>r.changes?.some(c=>c.ResourceType==='AWS::CloudFormation::Stack')
 const healthy=['CREATE_COMPLETE','UPDATE_COMPLETE','IMPORT_COMPLETE']
 const troubled=r=>r.action==='report'&&!!r.stack_status&&!healthy.includes(r.stack_status)
 const skips={no_match:'No registered folder to preview',target_busy:'Target busy'}
@@ -77,7 +92,7 @@ function records(data){
     const attention=risk||troubled(r)||(preview&&unclear(r)>0)||failed||['Unresolved','Unknown','Skipped'].includes(execution)
     const pr=Number.isSafeInteger(r.pr_number)&&r.pr_number>0?r.pr_number:null
     const verb=(Object.hasOwn(actions,r.action)?actions[r.action]:'Run')+(r.request_only?' request':'')
-    const row={...r,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,others,risks,risk,
+    const row={...r,confirmed,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,others,risks,risk,
       preview,attention,overall,verifiedStack,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
     if(!targets.has(i))targets.set(i,[])
     targets.get(i).push(row)

@@ -30,6 +30,7 @@ function detail(r,pane='evidence'){
     ${fact(local?'Source':'Repository',esc(r.repo))}
     ${r.pr?fact('Pull request',sourceLink(r)):''}
     ${r.sha?fact('Commit',`<code title="${esc(r.sha)}">${esc(r.sha.slice(0,8))}</code>${copy(r.sha,'commit SHA')}`):''}
+    ${r.confirmed?people(r):''}
     ${r.account?fact('AWS account',esc(r.account)):''}
     ${r.region?fact('Region',esc(r.region)):''}
     ${r.pipeline?fact('Pipeline',esc(r.pipeline)+stepLabel(r)):''}
@@ -48,6 +49,8 @@ function detail(r,pane='evidence'){
   </article>`
   if(!r.folders)showPane(pane)
 }
+// A confirmed change records both people. Approval itself stays on GitHub.
+const people=r=>fact('Requested by',esc(r.requester||''))+fact('Confirmed by',esc(r.actor||''))
 const stepLabel=r=>r.step_index?` · step ${r.step_index}${r.step_count?' of '+r.step_count:''}`:''
 function unmerged(r){
   const u=r.unmerged
@@ -92,7 +95,8 @@ function record(r){
 function nativeFacts(r){
   return coded(local?'Config file':'Folder',r.folder)+coded('Stack name',r.name)+coded('Operation',r.operation)+
     coded('Stack ARN',r.stack_id||r.arn)+coded('Change set ARN',r.change_set_id)+coded('Detection ID',r.detection_id)+
-    coded('Recorded status',r.stack_status)+coded('Previous status',r.before?.StackStatus)+
+    coded('Recorded status',r.stack_status)+
+    (r.before?.StackStatus==='NOT_FOUND'?fact('Previous status','No stack before the preview'):coded('Previous status',r.before?.StackStatus))+
     coded('Stack created',r.before?.CreationTime)+coded('Previous update',r.before?.LastUpdatedTime)+
     coded('Termination protection',r.before?.EnableTerminationProtection)
 }
@@ -105,6 +109,20 @@ function targetHistory(r){
       ${latest?`<small class="hist-latest">${latest}</small>`:''}`
     return t===r?`<div class="hist-row" aria-current="true">${content}<b>Viewing</b></div>`:`<a class="hist-row" href="${url(t.short)}">${content}${ico('chevron-right')}</a>`
   }).join('')}</div>`
+}
+const holder=r=>{
+  const label=Object.hasOwn(actions,r.busy_action)?actions[r.busy_action].toLowerCase():''
+  return label?` (${label}${Number.isSafeInteger(r.busy_pr_number)?' from PR #'+r.busy_pr_number:''})`:''
+}
+// What CloudFormation reported for a confirmed change, apart from what was approved.
+function changeOutcome(r){
+  const reported=r.verifiedStack?'':r.execution==='Completed'&&r.stack_status?`CloudFormation reported ${esc(r.stack_status)}.`:
+    r.execution==='In progress'?'The change has no verified result yet.':'No completed result is recorded.'
+  const approved=outline(r)
+  if(!approved)return reported
+  const list=r.resources?unread(r)?`When approved, ${approved}.`:`The approved inventory: ${approved}. The inventory cannot predict which resources a deletion retains.`:
+    `The approved change set listed ${approved}.`+(r.changes.some(c=>kind(c)==='conditional replacement')?' The result does not say which conditional replacements happened.':'')
+  return [reported,esc(list)].filter(Boolean).join(' ')
 }
 function evidence(r){
   let label=(r.preview&&r.overall?'Folder':r.verb)+' · '+r.execution,explanation='',kind='neutral'
@@ -121,7 +139,7 @@ function evidence(r){
   }else if(Object.hasOwn(skips,r.skipped)){
     label=skips[r.skipped]
     explanation=r.skipped==='no_match'?'The pull request changes no registered folder that can be previewed. No stack was read or changed.':
-      `Nothing ran or was queued. ${esc(r.busy_folder||'The target')} was held by run <code>${esc(r.busy_run||'')}</code>. Check that run, then follow the reply on GitHub.`
+      `Nothing ran or was queued. ${esc(r.busy_folder||'The target')} was held by run <code>${esc(r.busy_run||'')}</code>${holder(r)}. Check that run, then follow the reply on GitHub.`
   }else if(r.drift){
     label={Clean:'No drift detected',Unknown:'Drift unknown',Drifted:'Drift detected'}[r.finding]
     if(historicalCheck(r))label+=' on '+formatDay(r.time)
@@ -129,6 +147,8 @@ function evidence(r){
     explanation=r.finding==='Unknown'?'The check has no conclusive result.':'CloudFormation reports stack drift only. Property differences are unavailable.'
   }else if(r.request_only){
     explanation='An approval request does not execute a change.'
+  }else if(r.confirmed){
+    explanation=changeOutcome(r)
   }else if(unread(r)){
     explanation=`No inventory was read. The stack status was ${esc(r.before.StackStatus)}.`
   }else if(r.resources){
@@ -145,11 +165,11 @@ function evidence(r){
   else if(r.preview&&r.changes?.length===0)explanation='The change set lists no resource changes. It can still change other parts of the stack, such as outputs.'
   else if(!r.changes&&!r.stack_status)explanation='No stack result recorded.'
   if(r.preview&&r.overall&&!r.reconciliation)explanation=r.overall+' This preview cannot authorize a change. '+explanation
-  if(unclear(r)){
+  if(unclear(r)&&!r.confirmed){
     explanation+=` CloudFormation did not determine the effect of ${plural(unclear(r),'change')}.`
     if(r.preview)kind='warn'
   }
-  if(nestedStacks(r))explanation+=' Changes inside nested stacks are not shown or counted.'
+  if(nestedStacks(r)&&!r.confirmed)explanation+=' Changes inside nested stacks are not shown or counted.'
   if(r.verifiedStack){
     label=r.overall
     explanation=['Verified stack status · '+esc(r.verifiedStack)+'.',checkpointNote(r),explanation].filter(Boolean).join(' ')
@@ -157,12 +177,11 @@ function evidence(r){
   if(r.failed)kind='bad'
   const banner=`<div class="banner ${kind}">${ico(r.failed?'circle-alert':r.risk||kind==='warn'?'triangle-alert':'info',20)}<div><h2>${label}</h2><p>${explanation}</p></div></div>`
   const items=r.changes?[...r.changes].sort((a,b)=>severity(a)-severity(b)):r.resources
-  const body=items?`<div class="summary"><h2>${r.resources?'Inventory':esc(r.operation||'')+' change set'}</h2><div>${r.resources?unread(r)?'Not read':items.length+' listed':operationNames.map((op,n)=>`<span>${op} <b class="op o${n}">${r.totals[n]}</b></span>`).join('')+(r.others?`<span>Other <b class="op">${r.others}</b></span>`:'')}</div></div>
+  const body=items?`<div class="summary"><h2>${r.resources?r.confirmed?'Approved inventory':'Inventory':(r.confirmed?'Approved ':'')+esc(r.operation||'')+' change set'}</h2><div>${r.resources?unread(r)?'Not read':items.length+' listed':operationNames.map((op,n)=>`<span>${op} <b class="op o${n}">${r.totals[n]}</b></span>`).join('')+(r.others?`<span>Other <b class="op">${r.others}</b></span>`:'')}</div></div>
     ${items.length>1?finder(r):''}
     <div class="operations" id="operations">${matching(r,items).map(operation).join('')||(items.length?noMatch:'')}</div>`:''
   return `<div class="evidence">${banner}${body}<dl class="nativefacts">${nativeFacts(r)}</dl></div>`
 }
-const nestedStacks=r=>r.changes?.some(c=>c.ResourceType==='AWS::CloudFormation::Stack')
 const severity=c=>{
   const rank=effects.indexOf(effect(c))
   return rank<0?{Modify:3,Add:4}[c.Action]??5:rank

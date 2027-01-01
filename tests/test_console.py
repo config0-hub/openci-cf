@@ -3,6 +3,7 @@
 import io
 import json
 import sqlite3
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +14,7 @@ from test_hosted import FOLDER
 
 from openci_cf.console import snapshot
 from openci_cf.hosted.registry import folder_key
+from openci_cf.hosted.review import outline
 
 pytest_plugins = ["test_hosted"]
 
@@ -247,3 +249,9 @@ def test_partial_report(host, monkeypatch):
     assert good["folder_status"] == "succeeded" and good["stack_status"] == "CREATE_COMPLETE"
     assert failed["folder_status"] == "failed"
     assert "sensitive-output" not in str(good) and "private" not in str(failed)
+
+
+def test_console_and_comments_share_one_wording():
+    """console.test.cjs checks the same file against the browser code."""
+    for case in json.loads(Path(__file__).with_name("plan_outlines.json").read_text()):
+        assert outline(case["plan"]).replace("`", "") == case["outline"]

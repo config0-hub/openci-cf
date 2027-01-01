@@ -54,7 +54,7 @@ function mast(){
   themeButton()
 }
 const filters={
- runs:[['all','All runs',()=>true],['attention','Needs attention',r=>r.attention],['risk','Destructive',r=>r.risk],['failed','Failed',r=>r.failed],['busy','In progress',r=>r.running]],
+ runs:[['all','All runs',()=>true],['attention','Needs attention',r=>r.attention],['risk','Destructive',r=>r.risk],['changes','Applies and destroys',r=>r.confirmed],['failed','Failed',r=>r.failed],['busy','In progress',r=>r.running]],
  drift:[['all','All targets',()=>true],...['Drifted','Unknown','Clean'].map(key=>[key.toLowerCase(),key,r=>r.finding===key])]
 }
 const values=key=>[...new Set(rows.filter(r=>!isDrift()||r===latestDrift(r)).map(r=>r[key]).filter(Boolean))].sort()
@@ -139,14 +139,16 @@ function scopeRows(){
   return base.filter(r=>{
     if(['repo','region','execution','verb'].some(k=>state[k]&&r[k]!==state[k]))return false
     if(state.when&&snapshot-r.time>({'Last hour':1,'Last 24 hours':24,'Last 3 days':72}[state.when]*36e5))return false
-    const text=[r.id,r.sha,r.repo,r.actor,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.finding,r.risk?'risky':'',r.stack_id||r.arn,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline,triggers[r.trigger_event]].join(' ').toLowerCase()
+    const text=[r.id,r.sha,r.repo,r.actor,r.requester,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.finding,r.risk?'risky':'',r.stack_id||r.arn,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline,triggers[r.trigger_event]].join(' ').toLowerCase()
     return terms.every(q=>text.includes(q))
   })
 }
-const quickTitles={attention:'Failed or unresolved runs, destructive or unclear previews, reports of troubled stacks, unmerged applies, current drift findings',risk:'Previews with removals, replacements or a stack deletion',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
+const quickTitles={attention:'Failed or unresolved runs, destructive or unclear previews, reports of troubled stacks, unmerged applies, current drift findings',changes:'Confirmed applies and destroys, with their recorded outcome',risk:'Previews with removals, replacements or a stack deletion',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
 function results(){
   document.querySelectorAll('[data-order]').forEach(el=>el.value=state.sort+(state.asc?'-asc':'-desc'))
-  const base=scopeRows(), options=filters[view], drift=isDrift()
+  const base=scopeRows(), drift=isDrift()
+  // The local journal has no confirmation record, so it cannot fill this filter.
+  const options=filters[view].filter(([key])=>!local||key!=='changes')
   const focus=document.activeElement?.dataset
   $('#tabs').innerHTML=options.map(([key,name,pred])=>`<button data-group="${key}" aria-pressed="${state.group===key}" title="${quickTitles[key]||name}">${key==='all'?'':'<i aria-hidden="true"></i>'}${name}<span>${base.filter(pred).length}</span></button>`).join('')
   $('#fcount').textContent=filterCount()||''
@@ -186,15 +188,21 @@ function result(r){
   if(r.execution==='In progress')return '<span class="muted">In progress</span>'
   if(r.action==='report'&&r.overall)return `<span>${troubled(r)?troubledStatus(r):esc(r.stack_status||'No evidence')} ${overallStatus(r)}</span>`
   if(r.request_only)return 'Request only'
+  if(r.confirmed)return changeResult(r)
   const value=stackResult(r)
   return r.overall?`<div>${value}${overallStatus(r)}</div>`:value
+}
+// The approved list is what was asked for. It is never shown as the outcome.
+function changeResult(r){
+  const approved=outline(r)
+  return `<div>${esc(r.stack_status||'No evidence')}${approved?`<small>Approved · ${esc(approved)}</small>`:''}</div>`
 }
 function stackResult(r){
   if(unread(r)){
     const before=r.before.StackStatus
-    return (r.stack_status||before)===before?`${esc(before)} · inventory not read`:esc(r.stack_status)
+    return (r.stack_status||before)===before?esc(outline(r)):esc(r.stack_status)
   }
-  if(r.resources)return `${r.resources.length} listed`
+  if(r.resources)return outline(r)
   if(r.no_change===true)return 'No changes'
   if(troubled(r))return troubledStatus(r)
   if(r.preview&&r.changes?.length===0&&(r.stack_status||'AVAILABLE')==='AVAILABLE')return 'No resource changes listed'
@@ -224,7 +232,7 @@ function row(r){
   const exec=`<td class="exec">${executionStatus(r)}</td>`
   return `<tr data-key="${r.short}">
     ${drift?target+`<td class="out">${status(r.finding)}</td>`+exec+`<td class="trend">${historyStrip(r)}</td>`:run+target+`<td class="out">${result(r)}</td>`+exec}
-    <td class="source"><div>${sourceLink(r)}<span class="truncate">${esc(r.actor||'')}</span></div>${commit(r)}</td>
+    <td class="source"><div>${sourceLink(r)}<span class="truncate">${esc(r.actor||'')}${r.confirmed&&r.requester?' confirmed, '+esc(r.requester)+' requested':''}</span></div>${commit(r)}</td>
     <td class="time" title="${runDate(r)}">${ago(r.time)}</td>
     <td class="go">${ico('chevron-right',17)}</td></tr>`
 }

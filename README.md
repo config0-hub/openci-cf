@@ -74,6 +74,11 @@ Local report and drift results go to stdout and have no journal history.
 4. Use / to search, arrow keys to move between runs, Enter to open, Escape to
    return and ? for shortcuts. On narrow screens use **Filters** for sorting.
 
+**Applies and destroys** lists confirmed changes with who requested and who confirmed them.
+The status CloudFormation reported is the outcome. The approved list is shown apart, because
+it says what was asked for and not what happened. Counts use the same words as the pull
+request comments.
+
 **Destructive** lists previews with removals, replacements or a stack deletion. In an
 open preview, search its resources or choose **Removals and replacements**. A banner
 appears when an unmerged pull request last applied the stack. Skipped automatic previews
