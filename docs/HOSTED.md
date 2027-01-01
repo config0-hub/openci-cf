@@ -461,7 +461,7 @@ comment failed. If no comment could be confirmed, the registry has the result.
 
 ### Folder checks
 
-Each finished preview posts a commit status for every folder, next to the merge button. It
+Each finished preview from the pull request posts a commit status for every folder, next to the merge button. It
 is for the exact commit that was reviewed.
 
 | Preview | Name of the check |
@@ -492,7 +492,8 @@ if it is green. It describes the earlier preview, not the one that failed.
 | The command names a folder that is not registered. | Correct the name, or ask an operator to register the folder. |
 | The same preview is already running. | Wait. The running one posts the check. |
 | The run was stopped from outside. | Check the run in the registry. Preview again once it is resolved. |
-| GitHub did not accept the status. | The "accepted" comment says so. Check the token's permission, then preview again. |
+| The preview was started through the API and not from the pull request. | Comment `cf plan FOLDER` on the pull request. |
+| GitHub did not accept the status. | The "accepted" comment says so. A preview refused before that comment, for example for a busy folder, records it only in `checks_missing`. Check the token's permission, then preview again. |
 
 If the same preview was stopped and its result is unresolved, it still holds the folder. A
 new preview is refused and its check is red. Do not resubmit. Follow

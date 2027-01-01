@@ -222,6 +222,10 @@ test('a failed change says whether it ended, never started or has no recorded st
   for(const r of [unknown,uncertain])assert.doesNotMatch(context.evidence(r),/CloudFormation reported|did not start/)
   assert.match(context.result(uncertain),/Do not resubmit/)
   for(const r of [ended,idle])assert.ok(context.nextStep(r).includes(r.outcome)&&context.row(r).includes(r.outcome))
+  // The heading, the links and the history say the same as the result.
+  const headings=[ended,idle,unknown,uncertain].map(r=>plain(js('pair')(r)).trim())
+  assert.deepEqual(headings,['Failed · UPDATE_ROLLBACK_COMPLETE','Not started','Failed','Unresolved'])
+  for(const heading of headings)assert.ok(plain(context.targetHistory(ended)).includes(heading))
   const matches=js('filters').runs.find(([key])=>key==='changes')[2]
   assert.ok([ended,idle,unknown,uncertain].every(matches)&&ended.failed&&idle.failed)
 })
@@ -239,6 +243,7 @@ test('a confirmation that was not accepted is never listed as a confirmed change
     assert.doesNotMatch(context.record(r)+context.row(r),/Confirmed by|&lt;b&gt; confirmed/)
   }
   assert.match(context.result(refused),/Confirmation refused/)
+  assert.match(js('pair')(refused),/class="status bad".*Confirmation refused/)
   assert.match(context.evidence(refused),/was not accepted\. It started no change/)
   assert.match(context.evidence(unverified),/could not finish checking/)
   assert.match(context.evidence(pending),/checking this confirmation/)
