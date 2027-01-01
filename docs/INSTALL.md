@@ -101,9 +101,11 @@ This upgrade needs the new ZIP only. Template parameters and IAM roles stay the 
   pull request.
 * **The confirmation prompt is edited.** It turns into the progress and the result of that
   change. A script that waits for a new comment with the result must read the
-  [registry](HOSTED.md#config0-facing-contract). The JSON block keeps its fields.
+  [registry](HOSTED.md#config0-facing-contract). The JSON block keeps its fields. If GitHub
+  does not accept an edit, the result is in
+  [a new comment](HOSTED.md#where-to-find-the-result-of-a-change).
 * **Open prompts keep working.** A prompt from the earlier version can still be confirmed
-  until it expires. Its result is a new comment.
+  until it expires. Its result is a new comment, and the old prompt stays as it was.
 * **Upgrade the console on operator machines too.** The new registry fields are optional.
 
 To go back, install the earlier commit under a new key and replan. Remove any required

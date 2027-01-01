@@ -379,7 +379,9 @@ Commit abc1234 · Requested by ci-service
   review only", names the setting and does not suggest the command. The same checks still
   run on every request.
 * A config error names the file, the line and the field. The reply lists up to ten problems
-  in the file, counts the rest and never repeats a value. An engine failure is one of a
+  in the file, counts the rest and never repeats a value. A hosted `timeout` must be a whole
+  number of seconds from 61 to 3300. Without one, the service uses 1650.
+* An engine failure is one of a
   fixed set of causes. Anything else says that the CloudFormation operation failed, because
   its message can contain private data. Look in the stack events for the full text.
 * A drift reply gives a finding for each folder. A finished check is not a clean stack.
@@ -400,8 +402,9 @@ ends. It says one of these:
   change, even if it suggests one. Follow the notice. It gives the command for a new
   preview, or says not to resubmit when the outcome is unresolved.
 
-The comment stays as it was if the edit fails, or if the registered repository or trigger
-changed during the run. The service never edits a comment in another repository. It also
+The service tries an edit a second time if GitHub's answer is lost. The comment stays as it
+was if both tries fail, or if the registered repository or trigger changed during the run.
+The service never edits a comment in another repository. The comment also
 stays if the workflow is stopped from outside, because the finalizer has no GitHub access.
 Check the registry in these cases.
 
@@ -429,13 +432,32 @@ change is confirmed, then that the job was sent, then the verified result. The n
 gets a new comment, so the pull request keeps its history.
 
 * A refused confirmation does not touch the prompt. This includes one that is expired,
-  already used, not approved or for a busy folder. The refusal is a separate reply.
-* If the folder is busy, the reply says that nothing started, which run holds the folder
-  and how to ask again. The confirmation is not used.
-* If the comment was deleted or cannot be edited, the service posts a new one and continues
-  there. The job is never sent again because a comment failed.
+  already used, not approved or for a busy folder. The refusal is a separate reply. It says
+  "Confirmation posted by NAME, not accepted". Only an accepted one says "Confirmed by".
+* If the folder is busy, the reply says that nothing started and which run holds the folder.
+  A busy folder never uses up a confirmation. The reply says whether yours is still open,
+  has expired or was already used by another run. An open one can still be refused later, for
+  example after a new preview.
+* If a setting blocks the change, the busy reply says "For review only", names the setting
+  and does not suggest the command. If the folder's config cannot be read at that moment, the
+  reply suggests only a new preview.
 * If the workflow is stopped from outside, the comment can still show progress. Check the
   registry. "Nothing is proven yet" means exactly that.
+
+#### Where to find the result of a change
+
+| Comment | What it shows at the end |
+| --- | --- |
+| The confirmation prompt, in the normal case | The result |
+| A prompt that was deleted or could not be edited | The result is in a new comment. That comment links to the prompt it replaces. Once the prompt can be edited, it says that the change ended and links to the result. |
+| A prompt from a release before this layout | The prompt stays as it was. The progress and the result are in a new comment. |
+
+An edit is tried at most twice at each step. If GitHub accepts none of them, the old comment can
+still show a command or progress. The new comment says that it is out of date. Its command
+cannot start the change again, because the confirmation was used. To find the result, look
+for the latest comment with the same run ID under **Run details**, or open the run in the
+[console](../README.md#read-only-operator-console). The job is never sent again because a
+comment failed. If no comment could be confirmed, the registry has the result.
 
 ### Folder checks
 
@@ -453,16 +475,31 @@ name ends with a short suffix.
 * **Green** means that the folder succeeded, every other folder in the same preview
   succeeded and the full review is on the pull request. It does not mean that the change is
   small. The text of the check counts removals and replacements.
-* **Red** covers everything else. The folder failed, another folder failed, the review was
-  too large, the folder was busy, or the preview was interrupted or is unresolved. The text
-  says which.
-* There is no pending check, because a stopped workflow could never finish it. No check
-  means that no preview finished for that commit. After another preview of the same commit
-  starts, the check shows the earlier result until the new one ends. It also keeps the
-  earlier result if the new run is stopped from outside or GitHub does not accept the new
-  status. The registry has the current state, and apply and destroy always check it.
-* A preview skipped because the same preview is already running posts no check. The running
-  one does.
+* **Red** covers every other result for a known folder. The folder failed, another folder
+  failed, the review was too large, the folder was busy, or the preview was interrupted or is
+  unresolved. The text says which.
+* There is no pending check, because a stopped workflow could never finish it. After another
+  preview of the same commit starts, the check shows the earlier result until the new one ends.
+
+Some previews post no check. An earlier check for the same commit then stays as it was, even
+if it is green. It describes the earlier preview, not the one that failed.
+
+| No check because | What to do |
+| --- | --- |
+| The service could not tell which folders to preview. It could not read the pull request's files or the pipeline file, or an automatic or pipeline preview was refused before that. | Read the reply, correct the cause and preview again. |
+| An automatic preview found more than 20 changed folders. It previews none of them. | Comment `cf plan FOLDER,FOLDER` with up to 20 folders at a time. |
+| The pull request changes no registered folder. | Nothing to do. |
+| The command names a folder that is not registered. | Correct the name, or ask an operator to register the folder. |
+| The same preview is already running. | Wait. The running one posts the check. |
+| The run was stopped from outside. | Check the run in the registry. Preview again once it is resolved. |
+| GitHub did not accept the status. | The "accepted" comment says so. Check the token's permission, then preview again. |
+
+If the same preview was stopped and its result is unresolved, it still holds the folder. A
+new preview is refused and its check is red. Do not resubmit. Follow
+[Dispatch and recovery](#dispatch-and-recovery), then preview again.
+
+A check is never an approval. The registry has the current state, and apply and destroy
+always check it.
 
 To turn the checks on, give the service's GitHub token **Commit statuses: write** for this
 repository. Nothing else changes. Without the permission GitHub refuses the check, previews
@@ -486,8 +523,19 @@ pull requests or for a destroy preview are not touched.
 
 The [operator console](../README.md#read-only-operator-console) lists applies and destroys
 with who requested and who confirmed them, the status CloudFormation reported and the list
-that was approved. Use the **Applies and destroys** filter. The console is read only and
-runs on the operator's computer, so comments do not link to it.
+that was approved. Use the **Applies and destroys** filter. A failed change says what is
+known about it:
+
+* **Failed** with a stack status, such as `UPDATE_ROLLBACK_COMPLETE`. The worker read that
+  status after the change failed.
+* **Not started.** No job was sent to the engine.
+* **Failed** alone. A job was sent, but the run has no verified stack status. Check the stack.
+* **Do not resubmit.** The outcome is unknown.
+
+A confirmation that was not accepted is listed under **All runs** as "Apply confirmation" or
+"Destroy confirmation". It is not in the filter, because it changed nothing.
+
+The console is read only and runs on the operator's computer, so comments do not link to it.
 
 ### Last apply from an unmerged pull request
 
@@ -544,9 +592,14 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   Folder rows include sanitized plan or status evidence and the engine ID.
   Preview comments no longer contain the plan as JSON. Read it from these rows.
   No openci-tf policy checks are synthesized. Runs can also carry the optional fields
-  `change_comment_id`, `progress_comment_id`, `result_comment_id`, `checks_missing` and
-  `busy`. A change that succeeded has its result in `change_comment_id` and no
-  `result_comment_id`. `notice#<digest>/meta` rows hold skipped notices and expire like runs.
+  `change_comment_id`, `replaced_comment_id`, `progress_comment_id`, `result_comment_id`,
+  `checks_missing` and `busy`. `change_comment_id` is the comment that follows a change. It
+  differs from the prompt if `replaced_comment_id` names the prompt, or if the prompt is from
+  an earlier release. A change that succeeded has no `result_comment_id`. Its result is in
+  `change_comment_id`. If that comment could not be edited at the end, the result is in a later
+  comment with the same run ID, and the registry does not record which one. Take the outcome
+  from `status` and the folder rows, never from a comment.
+  `notice#<digest>/meta` rows hold skipped notices and expire like runs.
 * For `gitops/pr_machine.py`, change the command prefix to `cf` in the openci-cf
   adapter. Match numeric `command_comment_id` exactly, with
   `notification_target.type=github_pr` and PR number. A destroy plan uses
@@ -557,6 +610,7 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   parse the fenced JSON fields `intent_id`, `confirm_token`,
   `expires_at`, `pipeline` and `step`. The block is under **Confirmation details**, is the
   only JSON block in the comment and stays there when the comment later shows the result.
+  A comment that replaces the prompt has no JSON block.
   Match `consumer` on the intent to know whether the token was used. Confirm only after reading
   `intent#<token>/meta` and matching source run, action, PR, trigger, head,
   folder or checkpoint and pipeline digest. The digest is SHA-256 of compact
