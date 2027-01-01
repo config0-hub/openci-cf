@@ -1,7 +1,7 @@
 """Turn one finished run into a PR comment. Only verified evidence and fixed reasons appear."""
 
-from .gates import GRACE, PREVIEW, read_command
-from .github import COMMENT_LIMIT
+from .gates import GRACE, PREVIEW, read_command, record
+from .github import COMMENT_LIMIT, digest
 from .review import (
     ABSENT,
     OPEN_LINES,
@@ -11,9 +11,13 @@ from .review import (
     entries,
     fence,
     folded,
+    link,
+    moment,
+    named,
     nested,
     outline,
     phrase,
+    plain,
     tally,
     unmerged,
     unread,
@@ -29,9 +33,19 @@ NAMES = {
     "apply": "Apply",
     "destroy": "Destroy",
 }
+# What a run is doing until its result arrives
+DOING = {
+    "plan": "Previewing",
+    "plan_destroy": "Planning a destroy of",
+    "drift": "Checking drift of",
+    "report": "Reading the stack of",
+    "apply": "Applying",
+    "destroy": "Destroying",
+}
 HEALTHY = ("CREATE_COMPLETE", "UPDATE_COMPLETE", "IMPORT_COMPLETE")
 KNOWN_ACTIONS = ("Add", "Modify", "Remove", "Import")
 NAMES_SHOWN = 20
+STATUS_LIMIT = 140  # GitHub's limit for a commit status description
 COMPACT_MARGIN = 500  # The notice about omitted entries and the separators around it
 SEPARATOR = "\n\n"
 
@@ -124,7 +138,7 @@ def outcome(run, row):
     if uncertain(row):
         return 0, "❔", f"result unknown. {row.get('reason', 'No verified result')}."
     if row["status"] != "succeeded":
-        return 0, "❌", f"{row.get('reason', 'failed')}."
+        return 0, "❌", f"{plain(row.get('reason', 'failed'))}."
     plan = row.get("plan")
     status = row.get("stack_status")
     if plan:
@@ -227,6 +241,138 @@ def origin(run):
     return f"{commit} · {people}"
 
 
+def placement(row):
+    """Name the account and stack a change is for. Older rows can lack them."""
+    if not all(row.get(key) for key in ("account", "region", "name")):
+        return ""
+    return f"Account `{row['account']}` · Region `{row['region']}` · Stack {code(row['name'])}"
+
+
+def approved(plan):
+    """Keep what was confirmed next to its result."""
+    names = named(plan, COMMENT_LIMIT // 4) if plan else ""
+    if not names:
+        return ""
+    title = "Inventory at approval" if "resources" in plan else "Approved removals and replacements"
+    return folded(title, names)
+
+
+def accepted(run):
+    """Acknowledge a request before its result. The registry can be read with the run ID."""
+    text = f"⏳ {DOING[run['action']]} {scope(run)}. Request accepted · run `{run['run_id']}`"
+    if run.get("trigger_event"):
+        text += f" · automatic preview of `{run['commit_hash'][:7]}`"
+    return text
+
+
+def underway(run, row, plan, started=None):
+    """Describe a confirmed change between its confirmation and its verified result."""
+    action = run["action"]
+    if started is None:
+        title = f"{NAMES[action]} confirmed for"
+        text = (
+            f"Confirmation accepted. The change starts at least {GRACE[action]} seconds later. To stop "
+            "it, close the pull request before then."
+        )
+    else:
+        title = DOING[action]
+        text = (
+            f"The job was sent to the engine at {moment(started)}. CloudFormation can still be working. "
+            "Nothing is proven yet."
+        )
+    parts = [
+        f"### ⏳ {title} {scope(run)}: {outline(plan)}",
+        placement(row),
+        origin(run),
+        text + " This comment changes when there is a result.",
+        approved(plan),
+        details(run, []),
+    ]
+    return SEPARATOR.join(part for part in parts if part)
+
+
+def kept(run, text):
+    """Leave the confirmation's machine-readable block in the comment that carried the prompt."""
+    return text + (
+        SEPARATOR + folded("Used confirmation", record(run["prompt"])) if run.get("prompt") else ""
+    )
+
+
+def removed(names):
+    """Say that a removed config is not a request to delete its stack."""
+    return (
+        "Not previewed because this pull request removes the config: "
+        + capped(names)
+        + ". The stacks stay as they are. Removing a config never deletes a stack."
+    )
+
+
+def outdated(run, notice, comment_id):
+    """Replace a skipped notice once a later result covers the same folders."""
+    parts = [
+        f"{NAMES[run['action']]} was skipped here, and ran later for {capped(notice['folders'])}.",
+        f"[See the result]({link(run['repo_name'], run['notification_target']['pr_number'], comment_id)}).",
+    ]
+    text = " ".join(parts)
+    gone = removed(notice["unpreviewed"]) if notice.get("unpreviewed") else ""
+    return SEPARATOR.join(
+        part
+        for part in (text, gone, folded("Run details", f"- Skipped run `{notice['run_id']}`"))
+        if part
+    )
+
+
+def context(action, folder, targets):
+    """Name one folder's check. GitHub ignores the case of this name, so similar folders get a suffix."""
+    same = [name for name in targets if name.casefold() == folder.casefold()]
+    suffix = f" ({digest(folder)[:8]})" if len(same) > 1 else ""
+    return f"openci-cf/{'destroy-plan' if action == 'plan_destroy' else 'plan'}/{folder}{suffix}"
+
+
+def checks(run, rows, names, targets, comment_id):
+    """Build a finished commit status for each folder, failures first. Only a usable review is green."""
+    results = {row["folder"]: row for row in rows}
+    mixed = any(row["status"] != "succeeded" for row in rows)
+    items = []
+    for folder in names:
+        row = results.get(folder)
+        state, text = verdict(run, row, mixed)
+        text = text.replace("`", "")
+        if len(text) > STATUS_LIMIT:
+            text = text[: STATUS_LIMIT - 1] + "…"
+        status = {
+            "state": state,
+            "context": context(run["action"], folder, targets),
+            "description": text,
+        }
+        if comment_id:
+            pr = run["notification_target"]["pr_number"]
+            status["target_url"] = link(run["repo_name"], pr, comment_id)
+        items.append((folder, status))
+    return sorted(items, key=lambda item: item[1]["state"] == "success")
+
+
+def verdict(run, row, mixed):
+    """Return a commit status state and a public reason. A result that proves nothing is an error."""
+    name = NAMES[run["action"]]
+    if row and uncertain(row):
+        return "error", f"{name} result unknown. Do not resubmit. See the pull request comment"
+    if run.get("busy"):
+        return "error", f"{name} skipped. {run['busy']['folder']} is in use by another run"
+    if row and row["status"] != "succeeded":
+        state = "failure" if row["status"] == "failed" else "error"
+        return state, f"{name} failed. {plain(row.get('reason', 'No verified result'))}"
+    if run["status"] == "succeeded" and run.get("review_published") is True and row:
+        return "success", describe(row["plan"])
+    if not row:
+        return "error", f"{name} did not run. {plain(run.get('reason', 'No verified result'))}"
+    if mixed:
+        return "failure", f"{name} incomplete. Another folder did not succeed. Every folder must succeed"
+    if run["status"] == "infrastructure_error":
+        return "error", f"{name} was interrupted. Preview again"
+    return "error", f"{name} has no complete review comment. Preview again"
+
+
 def verified(run, row):
     """State what a confirmed change proved, and what CloudFormation did not report."""
     text = f"CloudFormation reported {code(row['stack_status'])} for {code(row['folder'])}."
@@ -260,7 +406,9 @@ def identifiers(run, row):
     if "change_set_id" in row:
         yield f"- {folder} change set {code(row['change_set_id'])}"
     before = row.get("plan", {}).get("before", {})
-    if before:
+    if before.get("StackStatus") == "NOT_FOUND":
+        yield f"- {folder} had no stack before the preview"
+    elif before:
         protected = before.get("EnableTerminationProtection")
         yield (
             f"- {folder} status before the preview {code(before['StackStatus'])}"
@@ -359,22 +507,52 @@ def request(verb, folder):
     return f"`cf {verb} {folder}`"
 
 
+def after_busy(run, busy):
+    """Say that nothing started, who holds the folder and how to ask again."""
+    place = code(busy["folder"])
+    unused = "No change was made. " if run["action"] in GRACE else ""
+    if "confirm" in run:
+        unused += "Your confirmation was not used. "
+    if not busy["active"]:
+        return (
+            f"{unused}Nothing was queued. {place} is still locked by run `{busy['run_id']}`." + RECONCILE
+        )
+    holder = f"run `{busy['run_id']}`"
+    if busy.get("action") in NAMES:
+        number = busy.get("pr_number")
+        source = f"from [PR #{number}](https://github.com/{run['repo_name']}/pull/{number})"
+        holder += f" ({NAMES[busy['action']].lower()} {source if number else 'outside a pull request'})"
+    text = (
+        f"{unused}Nothing was queued. {place} is in use by {holder}, which holds its lock. "
+        "Wait for that run's result, then "
+    )
+    again = f"comment `{read_command(run)}`"
+    if run["action"] not in GRACE:
+        return text + again + "."
+    text += f"{again} and request the change with `{change_command(run)}`."
+    if busy.get("confirm_until"):
+        text += (
+            f" The confirmation you posted works until {moment(busy['confirm_until'])} if that run leaves "
+            "the preview and the stack as they are."
+        )
+    return text
+
+
+def change_command(run):
+    """Repeat the request for the same change."""
+    names, checkpoint = run.get("selection") or run.get("folders") or ["FOLDER"], run.get("checkpoint")
+    if checkpoint:
+        return f"cf {run['action']} pipeline {checkpoint['pipeline']} step {checkpoint['step_index']}"
+    return f"cf {run['action']} {names[0]}"
+
+
 def after_failure(run, rows, compact):
     action = run["action"]
     errors = [row for row in rows if row["status"] == "infrastructure_error"]
     reasons = {item.get("reason") for item in [run, *rows]}
     busy = run.get("busy")
-    if busy and busy["active"]:
-        retry = "post a fresh confirmation" if "confirm" in run else f"comment `{read_command(run)}`"
-        return (
-            f"{code(busy['folder'])} is in use by run `{busy['run_id']}`, which holds its lock. Nothing "
-            f"was queued. Wait for that run's result, then {retry}."
-        )
     if busy:
-        return (
-            f"Nothing was queued. {code(busy['folder'])} is still locked by run `{busy['run_id']}`."
-            + RECONCILE
-        )
+        return after_busy(run, busy)
     if compact:
         note = "This result cannot authorize a change. The operator console keeps the recorded evidence."
         if any(map(uncertain, rows)):
@@ -438,7 +616,36 @@ def after_failure(run, rows, compact):
             "No folder of this preview can be changed yet. After the cause is corrected, comment "
             f"`{read_command(run)}`. Every folder must succeed."
         )
+    if action in PREVIEW.values() and rows and not rows[0].get("execution_id"):
+        return (
+            "Correct the cause. If it is in this pull request, push the fix. Then comment "
+            f"`{read_command(run)}`."
+        )
     return ""
+
+
+def restriction(run, rows):
+    """Say before anything else that a closed gate leaves the preview for review only."""
+    if run["action"] not in PREVIEW.values() or run["status"] != "succeeded":
+        return ""
+    verb = "apply" if run["action"] == "plan" else "destroy"
+    pipeline = run.get("pipeline")
+    changed = [row for row in rows if pipeline or row["plan"].get("no_change") is not True]
+    blocked = [row for row in changed if row.get("change_blocked")]
+    if not blocked:
+        return ""
+    reasons = ". ".join(dict.fromkeys(plain(row["change_blocked"]) for row in blocked))
+    cause = f"{verb.capitalize()} is blocked. {reasons}."
+    last = max(n for n, row in enumerate(rows, 1) if row.get("change_blocked"))
+    if pipeline and last < len(rows):
+        # A step needs its own gate and the gate of every later step.
+        return f"**Steps 1 to {last} are for review only.** {cause}"
+    if not pipeline and len(blocked) < len(changed):
+        return f"**For review only: {', '.join(code(row['folder']) for row in blocked)}.** {cause}"
+    return (
+        f"**This preview is for review only.** {cause} An operator or a config change has to allow it. "
+        "Then preview again."
+    )
 
 
 def after_success(run, rows, stale):
@@ -467,21 +674,14 @@ def after_success(run, rows, stale):
     verb = "apply" if action == "plan" else "destroy"
     if action in PREVIEW.values():
         blocked = [n for n, row in enumerate(rows, 1) if row.get("change_blocked")]
-        reasons = "; ".join(dict.fromkeys(rows[n - 1]["change_blocked"] for n in blocked))
-        refusal = (
-            f"This preview is for review only. {verb.capitalize()} is blocked. {reasons}. An operator "
-            "or a config change has to allow it. Then preview again."
-        )
         if pipeline:
             # A step needs its own gate and the gate of every later step.
             first = blocked[-1] + 1 if blocked else 1
             if first > len(rows):
-                return refusal
+                return ""
             start = f"Start with `cf {verb} pipeline {pipeline} step 1`, or continue"
             if blocked:
-                start = (
-                    f"Every step up to {first - 1} is blocked. {reasons}. Step {first} can only continue"
-                )
+                start = f"Step {first} can only continue"
             return (
                 f"After review and approval, request only the next step. {start} after the last "
                 "completed checkpoint. Replan the full pipeline between steps."
@@ -489,16 +689,11 @@ def after_success(run, rows, stale):
         changed = [row for row in rows if row["plan"].get("no_change") is not True]
         ready = [row["folder"] for row in changed if not row.get("change_blocked")]
         if not ready:
-            return refusal if changed else ""
+            return ""
         return (
             "After review and approval, request one folder with "
             + " or ".join(request(verb, name) for name in ready)
             + ". A separate confirmation follows."
-            + (
-                f" {verb.capitalize()} is blocked for the other folders. {reasons}."
-                if len(ready) < len(changed)
-                else ""
-            )
         )
     if pipeline and action in GRACE:
         step = run["step_index"]
@@ -543,8 +738,12 @@ def summary(run, rows, *, compact=False, stale=False):
     # A heading alone describes the only folder of a clean request.
     listed_all = bool(len(rows) > 1 or pipeline or run["status"] != "succeeded" or compact)
     parts = [f"### {headline(run, rows, compact)}", origin(run)]
+    if action in GRACE and rows:
+        parts.append(placement(rows[0]))
+    if not compact:
+        parts.append(restriction(run, rows))
     if run["status"] != "succeeded" and run.get("reason") and not run.get("busy"):
-        parts.append(run["reason"] + ".")
+        parts.append(plain(run["reason"]) + ".")
     if action in GRACE and rows and rows[0]["status"] == "succeeded":
         parts.append(verified(run, rows[0]))
     elif listed_all:
@@ -552,11 +751,7 @@ def summary(run, rows, *, compact=False, stale=False):
     elif action in ("drift", "report"):
         parts.append(f"CloudFormation reported {code(rows[0]['stack_status'])}.")
     if run.get("unpreviewed"):
-        parts.append(
-            "Not previewed because this pull request removes the config: "
-            + capped(run["unpreviewed"])
-            + ". The stacks stay as they are. Removing a config never deletes a stack."
-        )
+        parts.append(removed(run["unpreviewed"]))
     advised = [
         (row["folder"], row["plan"], row["unmerged"])
         for row in rows
@@ -603,5 +798,7 @@ def summary(run, rows, *, compact=False, stale=False):
     else:
         ending = details(run, rows)
         parts[review:review] = evidence(rows)
+        if action in GRACE and rows:
+            parts.append(approved(rows[0].get("approved")))
     parts.append(ending)
     return SEPARATOR.join(part for part in parts if part)

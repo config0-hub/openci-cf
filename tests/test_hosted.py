@@ -141,6 +141,28 @@ class FakeStack:
         self.status = "DELETE_COMPLETE"
 
 
+class Thread(list):
+    """The PR's comments as GitHub shows them. An edit replaces the text under the same ID."""
+
+    def __init__(self):
+        super().__init__()
+        self.ids, self.last = [], 0
+
+    def post(self, body):
+        self.last += 1
+        self.ids.append(self.last)
+        self.append(body)
+        return self.last
+
+    def patch(self, number, body):
+        if number in self.ids:
+            self[self.ids.index(number)] = body
+
+    def clear(self):
+        super().clear()
+        self.ids.clear()
+
+
 class Harness:
     comment_id = 0
     head = SHA
@@ -156,8 +178,9 @@ class Harness:
         self.tmp = tmp_path
         self.stack = FakeStack()
         self.second = FakeStack("other")
-        self.comments = []
+        self.comments = Thread()
         self.edits = {}
+        self.statuses = []
         self.files = []
         self.pulls = {}
         self.updated = datetime.now(timezone.utc)
@@ -229,8 +252,16 @@ class Harness:
             return self.pulls[path]
         if path.startswith("issues/comments/"):
             assert method == "PATCH"
-            self.edits[int(path.split("/")[-1])] = body["body"]
+            number = int(path.split("/")[-1])
+            self.edits[number] = body["body"]
+            self.comments.patch(number, body["body"])
             return {}
+        if path.startswith("statuses/"):
+            assert method is None and len(body["description"]) <= 140
+            self.statuses.append(
+                (path.split("/")[1], body["context"], body["state"], body["description"])
+            )
+            return {"id": len(self.statuses)}
         if path == "pulls/7":
             repo = {"full_name": self.settings["repo"]}
             return {
@@ -250,8 +281,7 @@ class Harness:
                 }
             ]
         if path == "issues/7/comments":
-            self.comments.append(body["body"])
-            return {"id": len(self.comments)}
+            return {"id": self.comments.post(body["body"])}
         assert path.startswith("contents/") and path.endswith(("?ref=" + SHA, "?ref=" + self.head))
         data = dict(self.data, stack_name="other") if path.startswith("contents/other/") else self.data
         blob = json.dumps(self.pipeline if "pipelines/" in path else data).encode()
@@ -653,21 +683,25 @@ def test_confirmation_ack_before_grace(host, action, seconds):
     h.stack.status = "CREATE_COMPLETE"
     plan = "cf plan " if action == "apply" else "cf plan --destroy "
     h.run(plan + FOLDER)
-    assert "accepted" in h.comments[-2] and h.run_id in h.comments[-2]
+    assert "ended" in h.comments[-2] and h.run_id in h.comments[-2]
     assert f"cf {action} {FOLDER}" in h.comments[-1]
     h.run(f"cf {action} " + FOLDER)
     token = h.token()
     event = h.hook(f"cf {action} confirm " + token)
     h.run_id = h.accept(event)["run_id"]
-    h.comments.clear()
+    before = len(h.comments)
     prepared = h.step("prepare")
     assert prepared["wait"] > seconds
     assert h.db.get("intent#" + token)["consumer"] == h.run_id
     assert not h.accept(event)["created"]
     assert h.step("prepare") == prepared
-    (reply,) = h.comments
-    assert all(s in reply for s in (h.run_id, FOLDER, action, "accepted", f"{seconds} seconds"))
-    assert token not in reply and len(h.requests) == 1
+    reply = h.comments[-1]
+    assert len(h.comments) == before and len(h.edits) == 2
+    assert all(
+        s in reply for s in (h.run_id, FOLDER, action.capitalize(), "accepted", f"{seconds} seconds")
+    )
+    assert f"confirm {token}" not in reply and len(h.requests) == 1
+    assert h.token() == token
     h.now += prepared["wait"]
     for _ in range(2):
         assert h.step("submit", folder=FOLDER) == {"pending": True}
@@ -778,7 +812,7 @@ def test_gate_names_folder_and_controls(host):
     h.target["apply"] = False
     h.run("cf plan " + FOLDER)
     h.run("cf apply " + FOLDER, "failed")
-    assert FOLDER in h.comments[-1] and "Target" in h.comments[-1]
+    assert f"registration does not allow apply for `{FOLDER}`" in h.comments[-1]
     h.target["apply"] = True
     h.data["apply"] = {"allow": False}
     h.run("cf plan " + FOLDER)
@@ -926,7 +960,7 @@ def test_gates(host):
     h.approved = True
     h.settings["enable_apply"] = False
     h.run("cf apply pipeline demo", "failed")
-    assert "Mutations disabled" in h.comments[-1]
+    assert "turned off for this service" in h.comments[-1]
     h.settings["enable_apply"] = True
     h.run("cf apply pipeline demo")
     token = h.token()
@@ -1445,8 +1479,8 @@ def test_no_credit_on_terminal_write_failure(host, monkeypatch, action):
     h.step("abort")
     h.step("abort")
     assert h.db.get("run#" + h.run_id)["status"] == "infrastructure_error"
-    accepted, reply = h.comments[start:]
-    assert "accepted" in accepted and len(h.requests) == 3
+    assert len(h.comments) == start and len(h.requests) == 3
+    reply = h.comments[-1]
     assert "infrastructure_error" in reply and "No checkpoint credit" in reply
     assert first.status in reply and first.arn in reply
     assert "succeeded" not in reply and "step 2" not in reply
@@ -1477,8 +1511,10 @@ def test_lost_confirmation_reply_preserves_checkpoint(host, monkeypatch):
     h.step("abort")
     h.step("finish")
     assert h.db.get(run["pk"]) == run and len(h.requests) == 3
-    accepted, reply = h.comments[start:]
-    assert "accepted" in accepted and "cf apply pipeline demo step 2" in reply
+    # Neither the edit nor the new comment was confirmed, so the first comment says so.
+    (reply,) = h.comments[start:]
+    assert "cf apply pipeline demo step 2" in reply
+    assert "could not be confirmed" in h.comments[start - 1]
     h.now += 2
     h.run("cf plan pipeline demo")
     h.run("cf apply pipeline demo step 2")

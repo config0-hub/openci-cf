@@ -143,12 +143,12 @@ def webhook(event, settings, raw):
         reject(git, pr, comment["id"], "Ignored because the pull request was closed or merged.")
         raise
     if comment["body"].strip() == "cf":
-        reject(git, pr, comment["id"], "Expected a command. " + HELP)
+        reject(git, pr, comment["id"], "Expected a command. " + usage(settings))
         return None
     try:
         parsed = command(comment["body"])
     except Failure as exc:
-        reject(git, pr, comment["id"], f"{exc}. {HELP}")
+        reject(git, pr, comment["id"], f"{exc}. {usage(settings)}")
         raise
     return comment["id"], dict(
         parsed,
@@ -159,11 +159,28 @@ def webhook(event, settings, raw):
     )
 
 
-HELP = (
-    "Post one command per comment. Try `cf plan FOLDER`, `cf report FOLDER` or `cf drift FOLDER`. "
-    "After review use `cf apply FOLDER`, then `cf apply confirm TOKEN`. "
-    "For deletion start with `cf plan --destroy FOLDER`. For pipelines use `cf plan pipeline NAME`."
-)
+def usage(settings):
+    """Name only the commands this service can accept. The gates still decide each request."""
+    allowed = [
+        action
+        for action in ("apply", "destroy")
+        if settings.get("enable_apply") is True
+        and any(target.get(action) is True for target in settings["targets"].values())
+    ]
+    text = (
+        "Post one command per comment. Try `cf plan FOLDER`, `cf report FOLDER` or `cf drift FOLDER`. "
+        "For pipelines use `cf plan pipeline NAME`. "
+    )
+    if "apply" in allowed:
+        text += "After review use `cf apply FOLDER`, then `cf apply confirm TOKEN`. "
+    if "destroy" in allowed:
+        text += (
+            "For deletion start with `cf plan --destroy FOLDER`. "
+            "After review use `cf destroy FOLDER`, then `cf destroy confirm TOKEN`. "
+        )
+    if not allowed:
+        text += "This service is for review only. Applies and destroys are turned off."
+    return text.strip()
 
 
 def reject(git, pr, comment_id, message):

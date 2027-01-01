@@ -20,10 +20,15 @@ COMPARE_LIMIT = 300
 # Half of the controller's Lambda timeout, so slow answers still leave time for the reply.
 FILE_SECONDS = 240
 READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
+STATUS_SECONDS = 60
 
 
 class ClosedPullRequest(Failure):
     pass
+
+
+class Unreadable(ValueError):
+    """A config that cannot be read at all. Its text names the place and never quotes the file."""
 
 
 def digest(value):
@@ -177,7 +182,23 @@ class GitHub:
         return self.request(f"issues/{pr}/comments", {"body": text})
 
     def edit(self, comment_id, text):
+        require(len(text) < COMMENT_LIMIT, "Review too large")
         self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+
+    def statuses(self, sha, items):
+        """Post finished commit statuses. Return the folders whose status GitHub did not confirm."""
+        deadline = time.monotonic() + STATUS_SECONDS
+        missing = []
+        refused = False
+        for folder, status in items:
+            try:
+                # One refusal answers for the token. Lost replies say nothing about the next folder.
+                require(not refused and time.monotonic() < deadline, "Commit status skipped")
+                self.request(f"statuses/{sha}", status)
+            except READ_ERRORS as exc:
+                refused = refused or isinstance(exc, Failure)
+                missing.append(folder)
+        return missing
 
     def pull_state(self, pr):
         """Read an earlier PR once. Any failure is unknown, never merged."""
@@ -278,8 +299,21 @@ class GitHub:
 
     def config(self, sha, folder, template):
         root = path(folder) + "/.openci_cf/"
-        data = yaml.load(self.file(sha, root + "config.yaml"), DataLoader)
-        cfg = config.parse(data, template, lambda name: self.file(sha, root + path(name)))
+        text = self.file(sha, root + "config.yaml")
+        try:
+            data = yaml.load(text, DataLoader)
+        except yaml.MarkedYAMLError as exc:
+            # The parser's own message can quote the file.
+            mark = exc.problem_mark or exc.context_mark
+            place = f" at line {mark.line + 1}" if mark else ""
+            raise Unreadable(f"`{root}config.yaml` is not valid YAML{place}") from None
+        except Failure as exc:
+            raise Failure(f"`{root}config.yaml`: {exc}") from None
+        try:
+            cfg = config.parse(data, template, lambda name: self.file(sha, root + path(name)))
+        except config.Problems as exc:
+            report = exc.located(f"`{root}config.yaml`", text)
+            raise (Unreadable if exc.unreadable else Failure)(report) from None
         binding = self.settings["targets"][folder]
         require(
             binding["identity"] == cfg["identity"] and 61 <= cfg["timeout"] <= 3300, "Target mismatch"

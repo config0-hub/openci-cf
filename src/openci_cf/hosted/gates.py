@@ -5,9 +5,9 @@ import secrets
 import time
 
 from ..cloudformation import require
-from .github import digest
+from .github import COMMENT_LIMIT, digest
 from .registry import folder_key
-from .review import code, destructive, impact, outline, unmerged
+from .review import code, destructive, folded, impact, link, moment, named, outline, plain, unmerged
 
 PREVIEW = {"apply": "plan", "destroy": "plan_destroy"}
 GRACE = {"apply": 15, "destroy": 60}
@@ -85,7 +85,7 @@ def retained(item):
     return type(ttl) is int and ttl > time.time()
 
 
-def predecessors(db, run, source, configs, targets, index):
+def predecessors(db, settings, run, source, configs, targets, index):
     """Rebuild credit from each target's latest mutation and its terminal confirmation."""
     prefix = []
     for position, name in enumerate(run["selection"][:index], 1):
@@ -93,9 +93,14 @@ def predecessors(db, run, source, configs, targets, index):
         previous_id = target.get("mutation_run_id")
         previous = db.get("run#" + previous_id) if previous_id else None
         expected = {**run["checkpoint"], "step_index": position}
-        missing = (
-            f"No current checkpoint for `{name}`. Check prior results, then review and complete "
-            f"`cf {run['action']} pipeline {expected['pipeline']} step {position}` first"
+        missing = f"No current checkpoint for `{name}`. Check prior results"
+        request = {"action": PREVIEW[run["action"]], "folder": name}
+        closed = closed_gate(settings, request, configs[name])
+        missing += (
+            f". Step {position} is blocked. {plain(closed)}"
+            if closed
+            else f", then review and complete `cf {run['action']} pipeline {expected['pipeline']} "
+            f"step {position}` first"
         )
         require(
             retained(previous)
@@ -156,7 +161,7 @@ def checked_plan(db, git, run, configs, targets):
             and source["checkpoint"]["pipeline_sha256"] == checkpoint["pipeline_sha256"],
             "Partial plan",
         )
-        run["predecessors"] = predecessors(db, run, source, configs, targets, index)
+        run["predecessors"] = predecessors(db, settings, run, source, configs, targets, index)
     pins = {}
     for name in names:
         target = targets[name]
@@ -188,13 +193,13 @@ def checked_plan(db, git, run, configs, targets):
     return checked, selected
 
 
-def closed_gate(settings, row):
+def closed_gate(settings, row, cfg=None):
     """Name a gate that would refuse this preview's change. Display only, checked_plan decides."""
     action = "destroy" if row["action"] == "plan_destroy" else "apply"
     folder = row["folder"]
     if settings.get("enable_apply") is not True:
         return "Mutations disabled"
-    if row.get("change_allowed") is False:
+    if (cfg[action] if cfg else row.get("change_allowed")) is False:
         return f"Folder `{folder}` blocks `{action}.allow`"
     if settings["targets"].get(folder, {}).get(action) is not True:
         return f"Target blocks {action} for `{folder}`"
@@ -223,7 +228,6 @@ def unmerged_apply(git, run, target):
 
 def issue(db, git, run, checked, target, source):
     plan = source["plan"]
-    folder = checked["folders"][0]
     # Another PR can apply between the preview and this prompt. Look again before the token's clock starts.
     advisory = unmerged_apply(git, run, target)
     token = secrets.token_hex(4)
@@ -245,35 +249,69 @@ def issue(db, git, run, checked, target, source):
     if advisory:
         run.update(unmerged=advisory)
     db.put(run)
+    preview = db.get("run#" + checked["source_run_id"])
+    run["change_comment_id"] = posted_id(
+        git.comment(intent["pr_number"], prompt(run, intent, plan, source, advisory, preview))
+    )
+
+
+def posted_id(posted):
+    """Return the comment ID from GitHub's answer, or None if the answer does not hold one."""
+    number = posted.get("id") if isinstance(posted, dict) else None
+    return number if type(number) is int else None
+
+
+def record(intent):
+    """The machine-readable confirmation. Its fields are a contract, see docs/HOSTED.md."""
     block = {
         "intent_id": intent["intent_id"],
-        "confirm_token": token,
+        "confirm_token": intent["token"],
         "expires_at": intent["expires_at"],
         "pipeline": intent.get("pipeline"),
         "step": intent.get("step_index"),
     }
-    action = intent["action"]
+    return f"```json\n{json.dumps(block)}\n```"
+
+
+def prompt(run, intent, plan, source, advisory, preview):
+    """Ask for one confirmation. Everything but the list of names is always shown."""
+    action, folder = intent["action"], intent["folders"][0]
     place = (
         f" · Pipeline {code(intent['pipeline'])} step {intent['step_index']} of {intent['step_count']}"
         if intent.get("pipeline")
         else ""
     )
-    parts = [
+    opening = [
         f"### {'⚠️ ' if destructive(plan) else ''}Confirm {action} of `{folder}`: {outline(plan)}",
-        f"Account `{source['account']}` · Region `{source['region']}` · Stack `{source['stack_id']}`{place}",
+        f"Account `{source['account']}` · Region `{source['region']}` · Stack {code(source['name'])}{place}",
         impact(plan),
+    ]
+    shown = preview.get("result_comment_id")
+    facts = [
+        f"- Full commit `{intent['commit_hash']}`",
+        f"- Stack {code(source['stack_id'])}",
+        f"- Change set {code(source['change_set_id'])}" if "change_set_id" in source else "",
+        f"- Preview run `{intent['source_run_id']}`",
+        f"- Request run `{run['run_id']}`",
+    ]
+    closing = [
         unmerged(run["repo_name"], [(folder, plan, advisory)] if advisory else [], action),
         (
-            f"From plan `{checked['source_run_id']}` at `{intent['commit_hash']}`. "
-            f"Requested by {code(run['actor'])}."
-        ),
-        (
-            f"**Next:** confirm within ten minutes with `cf {action} confirm {token}`. "
+            f"**To {action}, post this comment** before {moment(intent['expires_at'])}. "
             f"The change starts at least {GRACE[action]} seconds later."
         ),
-        f"```json\n{json.dumps(block)}\n```",
+        f"```text\ncf {action} confirm {intent['token']}\n```",
+        f"Requested by {code(run['actor'])} · Commit `{intent['commit_hash'][:7]}`"
+        + (
+            f" · [Full preview]({link(run['repo_name'], intent['pr_number'], shown)})"
+            if type(shown) is int
+            else ""
+        ),
+        folded("Confirmation details", "\n".join(filter(None, facts)) + "\n\n" + record(intent)),
     ]
-    git.comment(intent["pr_number"], "\n\n".join(part for part in parts if part))
+    required = sum(len(part) + 2 for part in [*opening, *closing])
+    parts = [*opening, named(plan, COMMENT_LIMIT - required - 100), *closing]
+    return "\n\n".join(part for part in parts if part)
 
 
 def authorize(db, run, intent, checked, target, consume):

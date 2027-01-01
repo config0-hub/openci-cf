@@ -82,7 +82,7 @@ class Registry:
             condition["ExpressionAttributeValues"].update({":unused": False, ":now": now})
         if "status" in row:
             row["status_rank"] = STATUS_RANK[row["status"]]
-        if row["pk"].startswith(("run#", "intent#")):
+        if row["pk"].startswith(("run#", "intent#", "notice#")):
             row.setdefault("created_at", now)
             row.setdefault("expire_ttl", row["created_at"] + 90 * 86400)
         update = dict(row, revision=revision + 1, updated_at=now)

@@ -14,14 +14,29 @@ from botocore.exceptions import BotoCoreError, ClientError
 from ..cloudformation import WORKER_ERRORS, Failure, require, validate_identity
 from ..engine import ResourceRefused
 from . import gates, transport
-from .github import COMMENT_LIMIT, READ_ERRORS, GitHub
+from .github import COMMENT_LIMIT, READ_ERRORS, GitHub, Unreadable, digest
 from .registry import Conflict, Registry, TargetBusy, folder_key, registration
-from .report import INTERRUPTED_EARLY, RECONCILE, dispatch_possible, summary
+from .report import (
+    INTERRUPTED_EARLY,
+    NAMES,
+    RECONCILE,
+    accepted,
+    checks,
+    dispatch_possible,
+    kept,
+    outdated,
+    summary,
+    uncertain,
+    underway,
+)
 
 logger = logging.getLogger(__name__)
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
 COMMENT_ERRORS = (Failure, HTTPException, OSError, ValueError, RuntimeError, BotoCoreError, ClientError)
 REGISTRY_ERRORS = (Conflict, BotoCoreError, ClientError)
+# A comment or status is never worth a run. This also covers answers of an unexpected shape.
+NOTICE_ERRORS = (*COMMENT_ERRORS, *REGISTRY_ERRORS, LookupError, TypeError, AttributeError)
+NOTICES_KEPT = 10
 
 
 def registered(git, run):
@@ -96,33 +111,50 @@ def prepare(db, git, run):
             db.lock(run, identities[name])
         except TargetBusy as exc:
             note_owner(db, run, name, exc.owner)
+            if intent:
+                # Nothing consumes the token before every lock is held.
+                run["busy"].update(confirm_until=intent["expires_at"])
             raise
     if run["action"] in gates.GRACE:
-        folder, _, _, _ = check_mutation(db, git, run, intent, True)
+        folder, _, _, source = check_mutation(db, git, run, intent, True)
         names = [folder] if intent else []
         if intent:
             issuer = db.get("run#" + intent["intent_run_id"])
             run.update(source_run_id=intent["source_run_id"], requester=issuer["actor"])
+            # Only the run that used the token takes over its prompt.
+            if type(issuer.get("change_comment_id")) is int:
+                fields = ("intent_id", "token", "expires_at", "pipeline", "step_index")
+                run.update(
+                    change_comment_id=issuer["change_comment_id"],
+                    prompt={key: intent[key] for key in fields if key in intent},
+                )
     run.update(jobs=names)
     db.put(run)
     # Only the invocation that saved the prepared jobs can acknowledge them.
     if names and run["ingress_source"] == "github":
-        action = run["action"]
-        text = f"openci-cf {action} accepted · run `{run['run_id']}`"
-        if run.get("trigger_event"):
-            text += f" · automatic preview of `{run['commit_hash'][:7]}`"
-        if intent:
-            text += (
-                f" · `{folder}`. Confirmation consumed. At least {gates.GRACE[action]} seconds "
-                "before dispatch. Close the PR during grace to block dispatch at recheck."
-            )
         try:
-            posted = git.comment(run["notification_target"]["pr_number"], text)
-            if type(posted.get("id")) is int:
-                db.put(dict(run, progress_comment_id=posted["id"]))
-        except (*COMMENT_ERRORS, Conflict, AttributeError):
+            if intent:
+                show(db, git, run, underway(run, source, source["plan"]))
+            else:
+                posted = git.comment(run["notification_target"]["pr_number"], accepted(run))
+                if gates.posted_id(posted):
+                    db.put(dict(run, progress_comment_id=posted["id"]))
+        except NOTICE_ERRORS:
             logger.warning("Could not acknowledge run %s", run["run_id"])
     return prepared(run)
+
+
+def show(db, git, run, text):
+    """Update the one comment of a confirmed change. Start a new one if it cannot be edited."""
+    if run.get("change_comment_id"):
+        try:
+            return git.edit(run["change_comment_id"], kept(run, text))
+        except COMMENT_ERRORS:
+            logger.warning("Could not update the prompt for run %s", run["run_id"])
+    posted = gates.posted_id(git.comment(run["notification_target"]["pr_number"], text))
+    run.pop("prompt", None)
+    run.update(change_comment_id=posted)
+    db.put(run)
 
 
 def select_changed(git, run):
@@ -138,7 +170,13 @@ def note_owner(db, run, name, owner):
     """Tell the operator whether the target is in use or needs recovery."""
     holder = db.get("run#" + owner)
     active = bool(holder) and holder["status"] not in TERMINAL
-    run.update(busy={"folder": name, "run_id": owner, "active": active})
+    busy = {"folder": name, "run_id": owner, "active": active}
+    if holder:
+        busy.update(action=holder["action"])
+        number = holder.get("notification_target", {}).get("pr_number")
+        if number:
+            busy.update(pr_number=number)
+    run.update(busy=busy)
 
 
 def prepared(run):
@@ -223,6 +261,13 @@ def submit(db, git, run, folder):
     ack = transport.dispatch(git.settings, job, cfg["timeout"], before_send)
     row.update(status="running", **ack)
     db.put(row)
+    if action in gates.GRACE and run.get("change_comment_id"):
+        # The job is already running. A lost update cannot change that, so it is not repeated here.
+        try:
+            text = underway(run, row, approved, started=now)
+            git.edit(run["change_comment_id"], kept(run, text))
+        except NOTICE_ERRORS:
+            logger.warning("Could not update progress for run %s", run["run_id"])
     return {"pending": True}
 
 
@@ -323,7 +368,7 @@ def shorten(run, rows):
             return text
     parts = [
         "### Result too large for one comment",
-        f"openci-cf {run['action']} · run `{run['run_id']}`, status `{run['status']}`",
+        f"{NAMES[run['action']]} · run `{run['run_id']}`, status `{run['status']}`",
         "The run registry keeps the recorded result of each folder."
         + (" This preview cannot authorize a change." if preview else ""),
         "**Next:** "
@@ -345,10 +390,114 @@ def unconfirmed(run, rows):
     return text
 
 
+def deliver(git, run, text):
+    """Put a change's result where it was confirmed, anything else in a new comment. Return its ID."""
+    own = run.get("change_comment_id")
+    if own:
+        try:
+            git.edit(own, kept(run, text))
+            return own
+        except COMMENT_ERRORS:
+            logger.warning("Could not update the change comment for run %s", run["run_id"])
+    return gates.posted_id(git.comment(run["notification_target"]["pr_number"], text))
+
+
+def publish_checks(db, git, run, rows):
+    """Report each previewed folder next to the merge button. It never changes the run's result."""
+    if run["action"] not in gates.PREVIEW.values() or not registered(git, run):
+        return
+    try:
+        names = run.get("jobs") or run.get("selection") or run.get("folders") or []
+        targets = git.settings["targets"]
+        names = [name for name in names if name in targets]
+        if run.get("busy"):
+            holder = db.get("run#" + run["busy"]["run_id"]) or {}
+            same = ("action", "commit_hash", "ingress_source", "notification_target")
+            if all(holder.get(key) == run[key] for key in same):
+                # The active run reports these folders for this commit itself.
+                names = [name for name in names if name not in holder.get("selection", [])]
+        missing = git.statuses(
+            run["commit_hash"], checks(run, rows, names, targets, run.get("result_comment_id"))
+        )
+        if missing:
+            logger.warning("Could not post every commit status for run %s", run["run_id"])
+            run.update(checks_missing=missing)
+            db.put(run)
+    except NOTICE_ERRORS:
+        logger.warning("Could not report commit statuses for run %s", run["run_id"])
+
+
+def notice_key(run):
+    target = [
+        run["trigger_id"],
+        run["repo_name"],
+        run["notification_target"]["pr_number"],
+        run["action"],
+    ]
+    return "notice#" + digest(target)
+
+
+def retire(db, git, run):
+    """Mark an earlier skipped notice as out of date once this run posted a result for its folders."""
+    row = db.get(notice_key(run)) if run.get("jobs") and run.get("result_comment_id") else None
+    if not row:
+        return
+    results = {name: db.get(run["pk"], folder_key(name)) for name in run["jobs"]}
+    # An unknown result keeps the lock, and the notice says how to recover it.
+    covered = {name for name, result in results.items() if result and not uncertain(result)}
+    kept_notices = []
+    for notice in row["notices"]:
+        # An older commit's late result says nothing about a newer commit that was skipped.
+        later = run["commit_hash"] == notice["commit_hash"] or run["created_at"] > notice["created_at"]
+        left = [name for name in notice["left"] if not later or name not in covered]
+        if not left:
+            try:
+                git.edit(notice["comment_id"], outdated(run, notice, run["result_comment_id"]))
+                continue
+            except COMMENT_ERRORS:
+                logger.warning("Could not update a skipped notice for run %s", run["run_id"])
+                left = notice["left"]
+        kept_notices.append(dict(notice, left=left))
+    if kept_notices != row["notices"]:
+        db.put(dict(row, notices=kept_notices))
+
+
+def notices(db, git, run):
+    """Remember a skipped notice, or retire the ones this result replaces."""
+    if run["action"] in gates.GRACE or not run.get("result_comment_id") or not registered(git, run):
+        return
+    try:
+        if not run.get("busy"):
+            return retire(db, git, run)
+        row = db.get(notice_key(run)) or {"pk": notice_key(run), "sk": "meta", "notices": []}
+        names = run["selection"]
+        notice = {
+            "comment_id": run["result_comment_id"],
+            "run_id": run["run_id"],
+            "commit_hash": run["commit_hash"],
+            "created_at": run["created_at"],
+            "folders": names,
+            "left": names,
+            "unpreviewed": run.get("unpreviewed", []),
+        }
+        db.put(dict(row, notices=[*row["notices"], notice][-NOTICES_KEPT:]))
+        # The holder can post its result while this notice is on its way.
+        holder = db.get("run#" + run["busy"]["run_id"])
+        same = holder and all(holder.get(k) == run[k] for k in ("action", "notification_target"))
+        if same and holder["status"] in TERMINAL:
+            retire(db, git, holder)
+    except NOTICE_ERRORS:
+        logger.warning("Could not update skipped notices for run %s", run["run_id"])
+
+
 def settle(git, run, rows, posted):
     """Turn the progress comment into a pointer. The run record stays the authority."""
-    comment_id = run.get("progress_comment_id")
-    if not comment_id or not registered(git, run):
+    comment_id = run.get("progress_comment_id") or run.get("change_comment_id")
+    # A change shows its result in its own comment, and an open prompt is a result of its own.
+    shown = comment_id == run.get("result_comment_id") or (
+        run.get("intent_id") and run["status"] == "succeeded"
+    )
+    if not comment_id or not registered(git, run) or shown:
         return
     if not posted:
         result = unconfirmed(run, rows)
@@ -356,8 +505,14 @@ def settle(git, run, rows, posted):
         result = "The result was posted, but it is not a complete review and cannot authorize a change."
     else:
         result = "See the result comment for this run."
+    if run.get("checks_missing"):
+        result += (
+            " GitHub did not confirm every commit status. The service's token may lack write access to "
+            "commit statuses."
+        )
     try:
-        git.edit(comment_id, f"openci-cf {run['action']} ended · run `{run['run_id']}`. {result}")
+        text = f"{NAMES[run['action']]} ended · run `{run['run_id']}`. {result}"
+        git.edit(comment_id, kept(run, text))
     except COMMENT_ERRORS:
         logger.warning("Could not update progress for run %s", run["run_id"])
 
@@ -418,8 +573,10 @@ def finish(db, git, run, failure=None, *, interrupted=False):
                 if review:
                     run.update(status="failed", notification_failed=True)
                 text = shorten(run, rows)
-            git.comment(run["notification_target"]["pr_number"], text)
+            placed = deliver(git, run, text)
             posted = True
+            if placed:
+                run["result_comment_id"] = placed
             if review and run["status"] == "succeeded":
                 run["review_published"] = True
         except COMMENT_ERRORS:
@@ -432,19 +589,28 @@ def finish(db, git, run, failure=None, *, interrupted=False):
         db.put(run)
     released = release(db, run)
     if git and run["ingress_source"] == "github":
+        publish_checks(db, git, run, rows)
         settle(git, run, rows, posted)
+        notices(db, git, run)
     return released
 
 
 def interruption(db, git, run, rows):
     """Post the interrupted result once. Return whether GitHub confirmed it."""
     try:
-        if not db.claim_reply(run["pk"], "summary"):
+        claimed = db.claim_reply(run["pk"], "summary")
+        own = run.get("change_comment_id")
+        if not claimed and not own:
             return False
         text = render(git, run, rows)
         if len(text) >= COMMENT_LIMIT:
             text = shorten(run, rows)
-        git.comment(run["notification_target"]["pr_number"], text)
+        if claimed:
+            run["result_comment_id"] = deliver(git, run, text)
+        else:
+            # Repeating an edit cannot publish a second result.
+            git.edit(own, kept(run, text))
+            run["result_comment_id"] = own
         return True
     except COMMENT_ERRORS:
         logger.warning("Could not publish interruption for run %s", run["run_id"])
@@ -460,7 +626,9 @@ def abort(db, run, notify):
             if registered(git, run):
                 rows = [db.get(run["pk"], folder_key(name)) for name in run.get("jobs", [])]
                 # Finish may have posted before it stopped. Correct that result, never post another.
-                settle(git, run, rows, interruption(db, git, run, rows))
+                posted = interruption(db, git, run, rows)
+                publish_checks(db, git, run, rows)
+                settle(git, run, rows, posted)
         except COMMENT_ERRORS + (KeyError, TypeError, AttributeError):
             logger.warning("Could not publish interruption for run %s", run["run_id"])
     return result
@@ -507,7 +675,7 @@ def task(event):
             raise
         if phase == "prepare":
             run["failure_stage"] = "prepare"
-            if isinstance(exc, Failure):
+            if isinstance(exc, (Failure, Unreadable)):
                 run["reason"] = str(exc)
             finish(db, git, run, "failed" if isinstance(exc, Failure) else "infrastructure_error")
             return {"run_id": run["run_id"], "folders": [], "wait": 0}
@@ -525,7 +693,7 @@ def task(event):
             row["dispatch_possible"] = False
         elif row.get("dispatch_possible"):
             row["reason"] = "Submission unconfirmed"
-        elif isinstance(exc, Failure):
+        elif isinstance(exc, (Failure, Unreadable)):
             row["reason"] = str(exc)
         row["failure_stage"] = phase
         row["status"] = (

@@ -6,12 +6,39 @@ from pathlib import Path
 
 import yaml
 
-from .cloudformation import require, validate_identity, validate_inputs, validate_keys
+from .cloudformation import Failure, require, validate_identity, validate_inputs, validate_keys
+
+PROBLEMS_SHOWN = 10
+
+
+class Problems(Failure):
+    """Everything wrong with one config. It names fields and never repeats a value."""
+
+    def __init__(self, found, unreadable):
+        super().__init__("; ".join(message for _, message in found))
+        # A missing field or a value that does not parse leaves no config to judge.
+        self.found, self.unreadable = found, unreadable
+
+    def located(self, name, text):
+        """Describe the problems in file order, with the line of each field that is present."""
+        root = yaml.compose(text, yaml.SafeLoader)
+        pairs = root.value if isinstance(root, yaml.MappingNode) else []
+        lines = {str(key.value): key.start_mark.line + 1 for key, _ in pairs}
+        found = sorted((lines.get(str(field), 0), message) for field, message in self.found)
+        shown = [f"line {line}: {text}" if line else text for line, text in found[:PROBLEMS_SHOWN]]
+        more = len(found) - len(shown)
+        number = f"{len(found)} problem" + ("" if len(found) == 1 else "s")
+        return f"{number} in {name}. " + "; ".join(shown) + (f"; {more} more not shown" if more else "")
 
 
 class Loader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         mapping = super().construct_mapping(node, deep)
+        seen = set()
+        for key, _ in node.value:
+            name = (key.tag, str(key.value))
+            require(name not in seen, f"Duplicate configuration key at line {key.start_mark.line + 1}")
+            seen.add(name)
         require(len(mapping) == len(node.value), "Duplicate configuration key")
         return mapping
 
@@ -58,40 +85,67 @@ def load(path, template=True):
     )
 
 
+FIELDS = {
+    "stack_name",
+    "aws_default_region",
+    "aws_account_id",
+    "cloudformation_stack_id",
+    "template",
+    "template_body",
+    "parameters",
+    "output_keys",
+    "capabilities",
+    "apply",
+    "destroy",
+    "timeout",
+}
+
+
 def parse(data, template, read_template):
-    """Validate the same inputs from a local folder or a pinned Git blob."""
-    require(
-        set(data)
-        <= {
-            "stack_name",
-            "aws_default_region",
-            "aws_account_id",
-            "cloudformation_stack_id",
-            "template",
-            "template_body",
-            "parameters",
-            "output_keys",
-            "capabilities",
-            "apply",
-            "destroy",
-            "timeout",
-        },
-        "Unknown config field",
+    """Validate the same inputs from a local folder or a pinned Git blob. Report every problem at once."""
+    if not isinstance(data, dict):
+        raise Problems([("", "Expected a mapping")], True)
+    found, unreadable = [], []
+
+    def check(field, validate, *args):
+        try:
+            validate(*args)
+        except Failure as exc:
+            found.append((field, str(exc)))
+
+    for field in data:
+        check(field, require, field in FIELDS, "Unknown config field")
+    for field in ("aws_account_id", "aws_default_region", "stack_name"):
+        if field not in data:
+            unreadable.append((field, f"`{field}` is missing"))
+    account, region, name = (
+        data.get(field) for field in ("aws_account_id", "aws_default_region", "stack_name")
     )
-    account, region, name = data["aws_account_id"], data["aws_default_region"], data["stack_name"]
+    # One valid stand-in for the other parts makes each message name its own field.
+    parts = {
+        "aws_account_id": (account, "us-east-1", "a"),
+        "aws_default_region": ("0" * 12, region, "a"),
+        "stack_name": ("0" * 12, "us-east-1", name),
+    }
+    for field, identity in parts.items():
+        if field in data:
+            check(field, validate_identity, *identity)
     arn = data.get("cloudformation_stack_id")
-    validate_identity(account, region, name, arn)
+    if not unreadable and not any(field in parts for field, _ in found):
+        check("cloudformation_stack_id", validate_identity, account, region, name, arn)
     timeout = data.get("timeout", 1650)
-    require(type(timeout) is int and timeout > 0, "Invalid timeout")
+    check("timeout", require, type(timeout) is int and timeout > 0, "Invalid timeout")
     keys = data.get("output_keys", [])
     if isinstance(keys, str):
         keys = [k.strip() for k in keys.split(",")] if keys else []
-    validate_keys(keys)
+    check("output_keys", validate_keys, keys)
     for verb in ("apply", "destroy"):
         gate = data.get(verb, {"allow": False})
-        require(
+        check(
+            verb,
+            require,
             isinstance(gate, dict) and list(gate) == ["allow"] and type(gate["allow"]) is bool,
-            "Use allow: true or false inside apply and destroy",
+            f"Use allow: true or false inside {verb}",
         )
     body, params, caps = (
         data.get("template_body"),
@@ -99,12 +153,29 @@ def parse(data, template, read_template):
         data.get("capabilities", []),
     )
     if template:
-        if "template" in data:
-            require("template_body" not in data, "Provide one template")
-            body = read_template(data["template"])
         if isinstance(params, str):
-            params = json.loads(params)
-        validate_inputs(body, params, caps, keys)
+            try:
+                params = json.loads(params)
+            except ValueError:
+                unreadable.append(("parameters", "Parameters are not valid JSON"))
+                params = {}
+        check("parameters", validate_inputs, "-", params, [], [])
+        check("capabilities", validate_inputs, "-", {}, caps, [])
+        source = "template_body"
+        if "template" in data:
+            source = "template"
+            check(source, require, "template_body" not in data, "Provide one template")
+            try:
+                body = read_template(data["template"])
+            except Failure:
+                # The read can fail for reasons outside this file. Alone, it keeps its own message.
+                if not found and not unreadable:
+                    raise
+                body = "-"
+                found.append((source, "The template was not read"))
+        check(source, validate_inputs, body, {}, [], [])
+    if found or unreadable:
+        raise Problems(found + unreadable, bool(unreadable))
     pin = hashlib.sha256(json.dumps([data, body], sort_keys=True).encode()).hexdigest()
     # A new plan may enable an operator gate on a pending CREATE. Reopening its
     # existing AWS artifact requires identical AWS inputs, while every intent
