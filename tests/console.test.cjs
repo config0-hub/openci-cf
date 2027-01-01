@@ -228,6 +228,14 @@ test('a failed change says whether it ended, never started or has no recorded st
   for(const heading of headings)assert.ok(plain(context.targetHistory(ended)).includes(heading))
   const matches=js('filters').runs.find(([key])=>key==='changes')[2]
   assert.ok([ended,idle,unknown,uncertain].every(matches)&&ended.failed&&idle.failed)
+  // A change stopped before its job keeps the approved list and its preview, and claims no result.
+  const [stopped]=rows({...change,not_started:true,operation:'UPDATE',source_run_id:'preview-1',arn:'arn:stack',
+    changes:[{Action:'Remove',LogicalResourceId:'Gone'},{Action:'Modify',Replacement:'Conditional',LogicalResourceId:'Db'}]})
+  const text=plain(context.evidence(stopped))
+  assert.match(text,/did not start\. No job was sent to the engine\. The approved change set listed 1 removal, 1 conditional replacement\./)
+  assert.match(text,/Approved UPDATE change set.*Gone/)
+  assert.doesNotMatch(text,/happened|CloudFormation reported/)
+  assert.match(context.record(stopped),/Approved preview run.*preview-1/)
 })
 
 test('a confirmation that was not accepted is never listed as a confirmed change',()=>{

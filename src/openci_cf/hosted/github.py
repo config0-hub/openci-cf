@@ -324,8 +324,19 @@ class GitHub:
             raise Unreadable(f"`{root}config.yaml` is not valid YAML{place}") from None
         except Failure as exc:
             raise Failure(f"`{root}config.yaml`: {exc}") from None
+
+        def read_template(name):
+            try:
+                place = root + path(name)
+            except Failure:
+                raise config.InvalidPath(
+                    "`template` must be a relative path inside `.openci_cf/`, without `..`. Use letters, "
+                    "digits, `.`, `_` and `-` in each name"
+                ) from None
+            return self.file(sha, place)
+
         try:
-            cfg = config.parse(data, template, lambda name: self.file(sha, root + path(name)), TIMEOUTS)
+            cfg = config.parse(data, template, read_template, TIMEOUTS)
         except config.Problems as exc:
             report = exc.located(f"`{root}config.yaml`", text)
             raise (Unreadable if exc.unreadable else Failure)(report) from None

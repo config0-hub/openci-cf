@@ -4,7 +4,7 @@ import json
 import secrets
 import time
 
-from ..cloudformation import require
+from ..cloudformation import Failure, require
 from .github import COMMENT_LIMIT, digest
 from .registry import folder_key
 from .review import code, destructive, folded, impact, link, moment, named, outline, plain, unmerged
@@ -85,6 +85,25 @@ def retained(item):
     return type(ttl) is int and ttl > time.time()
 
 
+def missing_step(db, settings, run, source, configs, targets, position):
+    """Say which step has to come first. Suggest its command only if the gates below would take it."""
+    names, pipeline = run["selection"], run["checkpoint"]["pipeline"]
+    text = f"No current checkpoint for `{names[position - 1]}`. Check prior results"
+    # That step needs its own gate and the gate of every later step.
+    for name in names[position - 1 :]:
+        request = {"action": PREVIEW[run["action"]], "folder": name}
+        closed = closed_gate(settings, request, configs[name])
+        if closed:
+            return f"{text}. Step {position} is blocked. {plain(closed)}"
+    step = f"complete `cf {run['action']} pipeline {pipeline} step {position}` first"
+    for name in names:
+        row = db.get(source["pk"], folder_key(name))
+        if targets[name].get("last_plan") != source["run_id"] or row["pin"] != configs[name]["pin"]:
+            # An attempt uses up the preview, and a newer one or a changed setting replaces it.
+            return f"{text}, then preview again with `{read_command(run)}`, review it and {step}"
+    return f"{text}, then review and {step}"
+
+
 def predecessors(db, settings, run, source, configs, targets, index):
     """Rebuild credit from each target's latest mutation and its terminal confirmation."""
     prefix = []
@@ -93,16 +112,7 @@ def predecessors(db, settings, run, source, configs, targets, index):
         previous_id = target.get("mutation_run_id")
         previous = db.get("run#" + previous_id) if previous_id else None
         expected = {**run["checkpoint"], "step_index": position}
-        missing = f"No current checkpoint for `{name}`. Check prior results"
-        request = {"action": PREVIEW[run["action"]], "folder": name}
-        closed = closed_gate(settings, request, configs[name])
-        missing += (
-            f". Step {position} is blocked. {plain(closed)}"
-            if closed
-            else f", then review and complete `cf {run['action']} pipeline {expected['pipeline']} "
-            f"step {position}` first"
-        )
-        require(
+        credited = (
             retained(previous)
             and previous["status"] == "succeeded"
             and "confirm" in previous
@@ -110,12 +120,13 @@ def predecessors(db, settings, run, source, configs, targets, index):
             and binding(previous) == binding(run)
             and previous["checkpoint"] == expected
             and previous["jobs"] == [name]
-            and previous["predecessors"] == prefix,
-            missing,
+            and previous["predecessors"] == prefix
         )
+        if not credited:
+            raise Failure(missing_step(db, settings, run, source, configs, targets, position))
         require(previous["updated_at"] < source["created_at"], "Replan after current checkpoints")
         row = db.get(previous["pk"], folder_key(name))
-        require(
+        credited = (
             retained(row)
             and row["status"] == "succeeded"
             and row["pin"] == configs[name]["pin"]
@@ -123,9 +134,10 @@ def predecessors(db, settings, run, source, configs, targets, index):
             and row["identity"] == configs[name]["identity"]
             and target.get("deleted") is (run["action"] == "destroy")
             and not target.get("install_unconfirmed")
-            and "pending" not in target,
-            missing,
+            and "pending" not in target
         )
+        if not credited:
+            raise Failure(missing_step(db, settings, run, source, configs, targets, position))
         prefix.append(previous_id)
     return prefix
 
@@ -180,7 +192,7 @@ def checked_plan(db, git, run, configs, targets):
             require(
                 settings["targets"][name].get(action) is True, f"Target blocks {action} for `{name}`"
             )
-        pins[name] = digest([row["pin"], row["operation"], row["plan"]])
+        pins[name] = evidence_digest(row)
         if name == folder:
             selected = row
     checked = dict(
@@ -191,6 +203,21 @@ def checked_plan(db, git, run, configs, targets):
         **checkpoint,
     )
     return checked, selected
+
+
+def evidence_digest(row):
+    return digest([row["pin"], row["operation"], row["plan"]])
+
+
+def approved_source(db, run, folder):
+    """Return the preview row that this run's used confirmation approved, or None if it does not match."""
+    source_id = run.get("source_run_id")
+    intent = db.get("intent#" + run["confirm"]) if source_id and "confirm" in run else None
+    if not intent or intent.get("consumer") != run["run_id"] or intent["source_run_id"] != source_id:
+        return None
+    row = db.get("run#" + source_id, folder_key(folder))
+    exact = row and "plan" in row and evidence_digest(row) == intent["pins"].get(folder)
+    return row if exact else None
 
 
 def closed_gate(settings, row, cfg=None):

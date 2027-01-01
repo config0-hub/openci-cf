@@ -89,7 +89,7 @@ function nextStep(r){
 }
 function record(r){
   return `<dl class="record">${coded('Run ID',r.id)}${coded('Run status',r.status)}${coded('Folder status',r.folder_status)}
-  ${coded('Engine ID',r.execution_id)}${coded('Pinned commit',r.sha)}${coded(r.attempt?'Confirmation posted by':r.request_only===false?'Confirmed by':r.trigger_event?'Pushed or opened by':'Requested by',r.actor)}${coded('Requested by',r.requester)}${coded('Pipeline',r.pipeline)}
+  ${coded('Engine ID',r.execution_id)}${coded('Pinned commit',r.sha)}${coded(r.attempt?'Confirmation posted by':r.request_only===false?'Confirmed by':r.trigger_event?'Pushed or opened by':'Requested by',r.actor)}${coded('Requested by',r.requester)}${coded('Approved preview run',r.source_run_id)}${coded('Pipeline',r.pipeline)}
   ${nativeFacts(r)}${fact('Started',runDate(r))}</dl>`
 }
 function nativeFacts(r){
@@ -129,7 +129,7 @@ function changeOutcome(r){
   const approved=outline(r)
   if(!approved)return reported
   const list=r.resources?unread(r)?`When approved, ${approved}.`:`The approved inventory: ${approved}. The inventory cannot predict which resources a deletion retains.`:
-    `The approved change set listed ${approved}.`+(r.changes.some(c=>kind(c)==='conditional replacement')?' The result does not say which conditional replacements happened.':'')
+    `The approved change set listed ${approved}.`+(!r.not_started&&r.changes.some(c=>kind(c)==='conditional replacement')?' The result does not say which conditional replacements happened.':'')
   return [reported,esc(list)].filter(Boolean).join(' ')
 }
 function evidence(r){

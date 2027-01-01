@@ -291,8 +291,11 @@ def accepted(run):
     return text
 
 
-def underway(run, row, plan, started=None):
-    """Describe a confirmed change between its confirmation and its verified result."""
+def underway(run, row, plan, started=None, *, followed=True):
+    """Describe a confirmed change between its confirmation and its verified result.
+
+    Only a comment whose ID is known can be followed up with an edit.
+    """
     action = run["action"]
     if started is None:
         title = f"{NAMES[action]} confirmed for"
@@ -310,7 +313,12 @@ def underway(run, row, plan, started=None):
         f"### ⏳ {title} {scope(run)}: {outline(plan)}",
         placement(row),
         origin(run),
-        text + " This comment changes when there is a result.",
+        text
+        + (
+            " This comment changes when there is a result."
+            if followed
+            else " The result appears here or in another comment for the same run."
+        ),
         approved(plan),
         details(run, []),
     ]
@@ -351,18 +359,20 @@ def removed(names):
     )
 
 
-def outdated(run, notice, comment_id):
-    """Replace a skipped notice once a later result covers the same folders."""
-    parts = [
-        f"{NAMES[run['action']]} was skipped here, and ran later for {capped(notice['folders'])}.",
-        f"[See the result]({link(run['repo_name'], run['notification_target']['pr_number'], comment_id)}).",
-    ]
-    text = " ".join(parts)
-    gone = removed(notice["unpreviewed"]) if notice.get("unpreviewed") else ""
+def outdated(run, comment_id=None):
+    """Replace a skipped run's notice once a later result covers its folders, or close it without one."""
+    name, folders = NAMES[run["action"]], capped(run["selection"])
+    if comment_id:
+        url = link(run["repo_name"], run["notification_target"]["pr_number"], comment_id)
+        text = f"{name} was skipped here, and ran later for {folders}. [See the result]({url})."
+    else:
+        text = (
+            f"{name} was skipped here for {folders}. Nothing was queued, and this notice is no longer "
+            "updated. Look for a later result on this pull request."
+        )
+    gone = removed(run["unpreviewed"]) if run.get("unpreviewed") else ""
     return SEPARATOR.join(
-        part
-        for part in (text, gone, folded("Run details", f"- Skipped run `{notice['run_id']}`"))
-        if part
+        part for part in (text, gone, folded("Run details", f"- Skipped run `{run['run_id']}`")) if part
     )
 
 
@@ -420,6 +430,19 @@ def verdict(run, row, mixed):
     return "error", f"{name} has no complete review comment. Preview again"
 
 
+def consented(action, plan):
+    """Count what was approved. It says nothing about what happened."""
+    if action == "destroy":
+        if unread(plan):
+            return f"The approved preview did not read an inventory at {code(unread(plan))}."
+        return f"The approved inventory listed {count(len(plan.get('resources', [])), 'resource')}."
+    if plan.get("no_change") is True:
+        return "The approved change set had no changes."
+    if plan and not plan["changes"]:
+        return "The approved change set listed no resource changes."
+    return f"The approved change set listed {describe(plan)}." if plan else ""
+
+
 def verified(run, row):
     """State what a confirmed change proved, and what CloudFormation did not report."""
     text = f"CloudFormation reported {code(row['stack_status'])} for {code(row['folder'])}."
@@ -427,21 +450,13 @@ def verified(run, row):
     if run["action"] == "destroy":
         if row["stack_status"] == "NOT_FOUND":
             text += " The stack was already absent."
-        if unread(plan):
-            return text + f" The approved preview did not read an inventory at {code(unread(plan))}."
-        return text + (
-            f" The approved inventory listed {count(len(plan.get('resources', [])), 'resource')}. "
-            "The result does not list resources that AWS retained."
-        )
-    if plan.get("no_change") is True:
-        return text + " The approved change set had no changes."
-    if plan and not plan["changes"]:
-        return text + " The approved change set listed no resource changes."
-    if plan:
-        text += f" The approved change set listed {describe(plan)}."
-        if tally([plan])["conditional replacement"]:
-            text += " The result does not say which conditional replacements happened."
-    return text
+        if not unread(plan):
+            unlisted = " The result does not list resources that AWS retained."
+            return f"{text} {consented(run['action'], plan)}{unlisted}"
+    elif plan and tally([plan])["conditional replacement"]:
+        unlisted = " The result does not say which conditional replacements happened."
+        return f"{text} {consented(run['action'], plan)}{unlisted}"
+    return f"{text} {consented(run['action'], plan)}".strip()
 
 
 def identifiers(run, row):
@@ -561,6 +576,11 @@ def token_note(busy):
         return f"That confirmation was already used by run `{busy['confirm_consumer']}`. "
     if state == "expired":
         return f"Your confirmation was not used. It expired at {moment(busy['confirm_until'])}. "
+    if state == "open":
+        return (
+            f"Your confirmation was not used. It expires at {moment(busy['confirm_until'])}, and a newer "
+            "request or preview can replace it before then. "
+        )
     return "Your confirmation was not used. "
 
 
@@ -602,13 +622,7 @@ def after_busy(run, busy):
         return text + " to review again." + blocked
     if busy.get("change_unchecked"):
         return text + ". Its reply says whether the change can be requested."
-    text += f" and request the change with `{change_command(run)}`."
-    if busy.get("confirm_state") == "open":
-        text += (
-            f" The confirmation you posted works until {moment(busy['confirm_until'])} if that run leaves "
-            "the preview and the stack as they are."
-        )
-    return text
+    return text + f" and request the change with `{change_command(run)}`."
 
 
 def change_command(run):
@@ -823,6 +837,12 @@ def summary(run, rows, *, compact=False, stale=False):
         parts.extend(results(run, rows, compact))
     elif action in ("drift", "report"):
         parts.append(f"CloudFormation reported {code(rows[0]['stack_status'])}.")
+    if action in GRACE and rows and run["status"] != "succeeded":
+        plan = rows[0].get("approved")
+        if plan and not dispatch_possible(rows[0]):
+            parts.append(
+                f"No engine job started, so this run changed nothing. {consented(action, plan)}"
+            )
     if run.get("unpreviewed"):
         parts.append(removed(run["unpreviewed"]))
     advised = [

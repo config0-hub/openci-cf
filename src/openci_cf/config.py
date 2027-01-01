@@ -31,6 +31,10 @@ class Problems(Failure):
         return f"{number} in {name}. " + "; ".join(shown) + (f"; {more} more not shown" if more else "")
 
 
+class InvalidPath(Failure):
+    """The config names a file that cannot be read from its place. Its text never repeats the value."""
+
+
 class Loader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         mapping = super().construct_mapping(node, deep)
@@ -177,6 +181,9 @@ def parse(data, template, read_template, timeouts=None):
             check(source, require, "template_body" not in data, "Provide one template")
             try:
                 body = read_template(data["template"])
+            except InvalidPath as exc:
+                body = "-"
+                found.append((source, str(exc)))
             except Failure:
                 # The read can fail for reasons outside this file. Alone, it keeps its own message.
                 if not found and not unreadable:

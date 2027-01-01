@@ -38,7 +38,9 @@ COMMENT_ERRORS = (Failure, HTTPException, OSError, ValueError, RuntimeError, Bot
 REGISTRY_ERRORS = (Conflict, BotoCoreError, ClientError)
 # A comment or status is never worth a run. This also covers answers of an unexpected shape.
 NOTICE_ERRORS = (*COMMENT_ERRORS, *REGISTRY_ERRORS, LookupError, TypeError, AttributeError)
-NOTICES_KEPT = 10
+NOTICES_KEPT = 100
+NOTICE_TRIES = 5
+NOTICE_SECONDS = 60
 
 
 def registered(git, run):
@@ -108,10 +110,15 @@ def prepare(db, git, run):
     require(len(set(identities.values())) == len(names), "Repeated target")
     run.update(status="running", selection=names, checkpoint=checkpoint, identities=identities)
     db.put(run)
+    revisions = run["target_revisions"] = {}
     for name in sorted(names, key=identities.get):
         try:
-            db.lock(run, identities[name])
+            revisions[name] = db.lock(run, identities[name])["revision"]
         except TargetBusy as exc:
+            for other in names:
+                if other not in revisions:
+                    target = db.get("stack#" + identities[other]) or {}
+                    revisions[other] = target.get("revision", 0)
             note_owner(db, run, name, exc.owner)
             if intent:
                 run["busy"].update(token_state(db, intent))
@@ -137,7 +144,7 @@ def prepare(db, git, run):
     if names and run["ingress_source"] == "github":
         try:
             if intent:
-                show(db, git, run, underway(run, source, source["plan"]))
+                show(db, git, run, source)
             else:
                 posted = git.comment(run["notification_target"]["pr_number"], accepted(run))
                 if gates.posted_id(posted):
@@ -176,14 +183,16 @@ def change_gate(git, run):
     return found
 
 
-def show(db, git, run, text):
+def show(db, git, run, source):
     """Update the one comment of a confirmed change. Start a new one if it cannot be edited."""
     own = run.get("change_comment_id")
     if own:
         try:
-            return git.edit(own, current(run, text, own))
+            return git.edit(own, current(run, underway(run, source, source["plan"]), own))
         except COMMENT_ERRORS:
             logger.warning("Could not update the prompt for run %s", run["run_id"])
+    # GitHub can save a new comment and lose the answer. Without its ID nothing can edit it later.
+    text = underway(run, source, source["plan"], followed=False)
     posted = gates.posted_id(git.comment(run["notification_target"]["pr_number"], current(run, text)))
     if posted:
         # The prompt still asks for a confirmation that was used. Finish corrects it.
@@ -445,11 +454,51 @@ def reported_by_holder(db, run):
     if not holder or any(holder.get(key) != run[key] for key in same):
         return []
     if holder["status"] in TERMINAL:
-        # It can finish after this run was refused. Stopped or still holding its lock, it reports nothing.
-        target = db.get("stack#" + run["identities"][busy["folder"]])
-        if holder["status"] == "infrastructure_error" or target.get("owner") == busy["run_id"]:
+        # It sends its checks before it ends. Stopped or unresolved, it can leave an older check in place.
+        row = db.get(holder["pk"], folder_key(busy["folder"]))
+        if holder["status"] == "infrastructure_error" or (row and uncertain(row)):
             return []
     return holder.get("selection", [])
+
+
+def reached_after(run, earlier, name):
+    """Tell whether this run took a folder after an earlier run took it or found it busy.
+
+    The target's revision grows with every write, so it orders runs of the same second.
+    """
+    taken, seen = (item.get("target_revisions", {}).get(name) for item in (run, earlier))
+    return taken is not None and seen is not None and taken > seen
+
+
+def followed(db, run, name, target):
+    """Tell whether a later run of the same preview reports this folder. Its check is the newer one."""
+    for run_id in {target.get("owner"), target.get("last_plan")} - {None, run["run_id"]}:
+        later = db.get("run#" + run_id)
+        if (
+            later
+            and all(later.get(key) == run[key] for key in ("action", "commit_hash", "ingress_source"))
+            # A stopped run may report nothing.
+            and later["status"] != "infrastructure_error"
+            and reached_after(later, run, name)
+        ):
+            return True
+    return False
+
+
+def sendable(db, run, items):
+    """Look at the folder's lock just before each check is sent.
+
+    Only the run that holds a folder can report success. It lets go after its checks, so an older
+    success never follows a newer result.
+    """
+    for name, status in items:
+        identity_value = run.get("identities", {}).get(name)
+        target = (db.get("stack#" + identity_value) if identity_value else None) or {}
+        held = target.get("owner") == run["run_id"]
+        if held or (status["state"] != "success" and not followed(db, run, name, target)):
+            yield name, status
+        else:
+            logger.warning("Left out an outdated commit status for run %s", run["run_id"])
 
 
 def publish_checks(db, git, run, rows):
@@ -461,13 +510,11 @@ def publish_checks(db, git, run, rows):
         targets = git.settings["targets"]
         elsewhere = reported_by_holder(db, run)
         names = [name for name in names if name in targets and name not in elsewhere]
-        missing = git.statuses(
-            run["commit_hash"], checks(run, rows, names, targets, run.get("result_comment_id"))
-        )
+        items = checks(run, rows, names, targets, run.get("result_comment_id"))
+        missing = git.statuses(run["commit_hash"], sendable(db, run, items))
         if missing:
             logger.warning("Could not post every commit status for run %s", run["run_id"])
             run.update(checks_missing=missing)
-            db.put(run)
     except NOTICE_ERRORS:
         logger.warning("Could not report commit statuses for run %s", run["run_id"])
 
@@ -482,29 +529,98 @@ def notice_key(run):
     return "notice#" + digest(target)
 
 
+def amend_notices(db, run, change):
+    """Change the saved notices. Another run can write them in between, so look again."""
+    key = notice_key(run)
+    for _ in range(NOTICE_TRIES):
+        row = db.get(key) or {"pk": key, "sk": "meta"}
+        saved = row.get("skipped", [])
+        skipped = change(saved)
+        if skipped == saved:
+            return
+        try:
+            return db.put(dict(row, skipped=skipped))
+        except Conflict:
+            continue
+    raise Conflict
+
+
+def replaces(run, skipped, name, row):
+    """Tell whether this run's result for one folder stands in for a skipped preview of it."""
+    # An unknown result keeps the lock, and the notice says how to recover it.
+    if not row or uncertain(row):
+        return False
+    if run["commit_hash"] == skipped["commit_hash"] or run["created_at"] > skipped["created_at"]:
+        return True
+    # An older commit's late result says nothing about a newer commit that was skipped. Within one second
+    # the order of the locks decides. Only a job that was prepared after its lock proves the head again.
+    return (
+        run["created_at"] == skipped["created_at"]
+        and "execution_id" in row
+        and reached_after(run, skipped, name)
+    )
+
+
 def retire(db, git, run):
-    """Mark an earlier skipped notice as out of date once this run posted a result for its folders."""
-    row = db.get(notice_key(run)) if run.get("jobs") and run.get("result_comment_id") else None
-    if not row:
+    """Mark earlier skipped notices as out of date once this run posted a result for their folders."""
+    saved = db.get(notice_key(run)) if run.get("jobs") and run.get("result_comment_id") else None
+    if not saved:
         return
     results = {name: db.get(run["pk"], folder_key(name)) for name in run["jobs"]}
-    # An unknown result keeps the lock, and the notice says how to recover it.
-    covered = {name for name, result in results.items() if result and not uncertain(result)}
-    kept_notices = []
-    for notice in row["notices"]:
-        # An older commit's late result says nothing about a newer commit that was skipped.
-        later = run["commit_hash"] == notice["commit_hash"] or run["created_at"] > notice["created_at"]
-        left = [name for name in notice["left"] if not later or name not in covered]
-        if not left:
-            try:
-                git.edit(notice["comment_id"], outdated(run, notice, run["result_comment_id"]))
-                continue
-            except COMMENT_ERRORS:
-                logger.warning("Could not update a skipped notice for run %s", run["run_id"])
-                left = notice["left"]
-        kept_notices.append(dict(notice, left=left))
-    if kept_notices != row["notices"]:
-        db.put(dict(row, notices=kept_notices))
+    deadline = time.time() + NOTICE_SECONDS
+    closed, failed, left = set(), set(), {}
+    for notice in saved.get("skipped", []):
+        if time.time() > deadline:
+            break  # The next result continues with the rest.
+        run_id = notice["run_id"]
+        skipped = db.get("run#" + run_id)
+        if not skipped:
+            closed.add(run_id)
+            continue
+        names = skipped["selection"]
+        waiting = [
+            n for n in notice["left"] if not replaces(run, skipped, names[n], results.get(names[n]))
+        ]
+        if waiting:
+            left[run_id] = waiting
+            continue
+        try:
+            git.edit(skipped["result_comment_id"], outdated(skipped, run["result_comment_id"]))
+            closed.add(run_id)
+        except COMMENT_ERRORS:
+            logger.warning("Could not update a skipped notice for run %s", run["run_id"])
+            failed.add(run_id)
+
+    def keep(notices):
+        kept_notices = [
+            dict(item, left=[n for n in item["left"] if n in left.get(item["run_id"], item["left"])])
+            for item in notices
+            if item["run_id"] not in closed
+        ]
+        # Comments that refuse an edit go last, so they cannot use up the time of the others.
+        return sorted(kept_notices, key=lambda item: item["run_id"] in failed)
+
+    amend_notices(db, run, keep)
+
+
+def remember(db, git, run):
+    """Save a skipped notice until a result replaces it. The skipped run has its comment and folders."""
+    notice = {"run_id": run["run_id"], "left": list(range(len(run["selection"])))}
+    dropped = []
+
+    def add(notices):
+        dropped[:] = notices[: -NOTICES_KEPT + 1]
+        return [*notices[-NOTICES_KEPT + 1 :], notice]
+
+    amend_notices(db, run, add)
+    for item in dropped:
+        # The record is full. Close the oldest notice instead of leaving it as if it were current.
+        skipped = db.get("run#" + item["run_id"])
+        try:
+            if skipped:
+                git.edit(skipped["result_comment_id"], outdated(skipped))
+        except COMMENT_ERRORS:
+            logger.warning("Could not close the oldest skipped notice for run %s", run["run_id"])
 
 
 def notices(db, git, run):
@@ -514,18 +630,7 @@ def notices(db, git, run):
     try:
         if not run.get("busy"):
             return retire(db, git, run)
-        row = db.get(notice_key(run)) or {"pk": notice_key(run), "sk": "meta", "notices": []}
-        names = run["selection"]
-        notice = {
-            "comment_id": run["result_comment_id"],
-            "run_id": run["run_id"],
-            "commit_hash": run["commit_hash"],
-            "created_at": run["created_at"],
-            "folders": names,
-            "left": names,
-            "unpreviewed": run.get("unpreviewed", []),
-        }
-        db.put(dict(row, notices=[*row["notices"], notice][-NOTICES_KEPT:]))
+        remember(db, git, run)
         # The holder can post its result while this notice is on its way.
         holder = db.get("run#" + run["busy"]["run_id"])
         same = holder and all(holder.get(k) == run[k] for k in ("action", "notification_target"))
@@ -568,6 +673,27 @@ def settle(git, run, rows, posted):
             logger.warning("Could not update progress for run %s", run["run_id"])
 
 
+def keep_approval(db, run, row):
+    """Keep what the used confirmation approved with a change that was never sent. No job fields."""
+    if run["action"] not in gates.GRACE or "approved" in row or dispatch_possible(row):
+        return
+    try:
+        source = gates.approved_source(db, run, row["folder"])
+        if source:
+            fields = ("operation", "account", "region", "name")
+            kept_row = dict(
+                row,
+                action=run["action"],
+                arn=source["stack_id"],
+                approved=source["plan"],
+                **{key: source[key] for key in fields},
+            )
+            db.put(kept_row)
+            row.update(kept_row)
+    except NOTICE_ERRORS:  # The run still has to end and release its lock.
+        logger.warning("Could not keep the approved list for run %s", run["run_id"])
+
+
 def finish(db, git, run, failure=None, *, interrupted=False):
     if run["status"] in TERMINAL:
         return release(db, run)
@@ -578,6 +704,7 @@ def finish(db, git, run, failure=None, *, interrupted=False):
             row = row or {"pk": run["pk"], "sk": folder_key(folder), "folder": folder}
             row.update(status="infrastructure_error")
             db.put(row)
+        keep_approval(db, run, row)
         rows.append(row)
     if interrupted:
         failure = "infrastructure_error"
@@ -636,11 +763,14 @@ def finish(db, git, run, failure=None, *, interrupted=False):
                 run["status"] = "failed"
     elif review and run["status"] == "succeeded":
         run.update(status="failed", notification_failed=True)
+    if git and run["ingress_source"] == "github":
+        # Until the run ends, its locks keep a newer preview from reporting first. If this stops, Abort
+        # replaces the checks that were sent.
+        publish_checks(db, git, run, rows)
     if not confirmed or run.get("notification_failed"):
         db.put(run)
     released = release(db, run)
     if git and run["ingress_source"] == "github":
-        publish_checks(db, git, run, rows)
         settle(git, run, rows, posted)
         notices(db, git, run)
     return released
@@ -678,9 +808,12 @@ def abort(db, run, notify):
                 rows = [db.get(run["pk"], folder_key(name)) for name in run.get("jobs", [])]
                 # Finish may have posted before it stopped. Correct that result, never post another.
                 posted = interruption(db, git, run, rows)
+                # The locks are free by now. A newer run's check is left alone.
                 publish_checks(db, git, run, rows)
                 settle(git, run, rows, posted)
-        except COMMENT_ERRORS + (KeyError, TypeError, AttributeError):
+                if run.get("checks_missing"):
+                    db.put(run)
+        except NOTICE_ERRORS:
             logger.warning("Could not publish interruption for run %s", run["run_id"])
     return result
 

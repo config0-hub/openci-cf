@@ -128,7 +128,9 @@ def hosted_history(table_name, trigger):
         if run["action"] in ("apply", "destroy"):
             base["request_only"] = "confirm" not in run
             confirmed = confirmation(run)
-            if confirmed not in (None, "accepted"):
+            if confirmed == "accepted":
+                base.update(fields(run, "source_run_id"))
+            elif confirmed:
                 base["confirmation"] = confirmed
             base.update(advice(run))
             # Requests have no jobs. Prepare saves the whole pipeline in execution
