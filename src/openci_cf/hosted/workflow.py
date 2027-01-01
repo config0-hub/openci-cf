@@ -168,8 +168,11 @@ def completed(db, git, run, steps):
 
     Display only, predecessors decides.
     """
-    if run["busy"].get("action") in gates.GRACE:
-        return None  # The running change can complete an earlier step or undo one.
+    holder = run["busy"].get("action")
+    # A running change can complete an earlier step or undo one. A preview of a deleted stack starts a
+    # new one, which undoes its destroy step.
+    if holder in gates.GRACE or (run["action"] == "destroy" and holder == "plan"):
+        return None
     prefix = []
     for name in run["selection"][:steps]:
         target = db.get("stack#" + run["identities"][name]) or {}

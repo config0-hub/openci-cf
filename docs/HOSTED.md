@@ -449,8 +449,8 @@ gets a new comment, so the pull request keeps its history.
   and does not suggest the command. If the folder's config cannot be read at that moment, the
   reply suggests only a new preview.
 * A busy pipeline step is suggested again only if every earlier step is complete at that moment.
-  If one is missing, or another apply or destroy is running, the reply suggests only a new preview of
-  the pipeline. That preview says which steps are open.
+  If one is missing, or a running apply, destroy or preview could change that, the reply suggests only
+  a new preview of the pipeline. That preview says which steps are open.
 * If an accepted change stops before its job starts, for example because the approval was
   withdrawn during the wait, the comment says "not started". It keeps the account, the stack
   and what was approved, apart from the outcome.

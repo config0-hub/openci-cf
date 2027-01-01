@@ -656,6 +656,39 @@ def test_busy_step_is_offered_only_after_proven_steps(host, stepped, action, sta
         assert change not in text
 
 
+def test_busy_destroy_step_waits_for_a_preview_that_recreates_the_stack(host, stepped):
+    """A preview of a deleted stack starts a new one, so the completed step no longer counts."""
+    h, first = host, stepped("destroy", 1)
+    h.target.pop("stack_id")
+    h.settings["targets"]["other"].pop("stack_id")
+    h.stack.status = h.second.status = None
+    h.run("cf plan pipeline demo")
+    for step in (1, 2):
+        h.run(f"cf apply pipeline demo step {step}")
+        h.run(f"cf apply confirm {h.token()}")
+        h.now += 2
+        h.run("cf plan pipeline demo")
+    preview, change = pipeline_commands("destroy")
+    h.run(preview)
+    h.run(change + "1")
+    h.run(f"cf destroy confirm {h.token()}")
+    h.now += 2
+    h.second.status = None
+    h.run_id = owner = h.accept(h.hook("cf plan " + first))["run_id"]
+    h.step("prepare")
+    h.step("submit", folder=first)
+    h.run(change + "2", "failed")
+    text = h.comments[-1]
+    assert f"was in use by run `{owner}`" in text and f"`{preview}`" in text and change not in text
+    h.run_id = owner
+    h.engine(h.requests[-1])
+    h.step("poll", folder=first)
+    h.step("finish")
+    h.run(preview)
+    h.run(change + "2", "failed")
+    assert f"No current checkpoint for `{first}`" in h.comments[-1]
+
+
 def test_busy_change_with_an_unreadable_config_offers_only_a_preview(host, monkeypatch):
     h = host
     existing(h)
