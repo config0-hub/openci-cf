@@ -78,8 +78,9 @@ Local report and drift results go to stdout and have no journal history.
 The status CloudFormation reported is the outcome. The approved list is shown apart, because
 it says what was asked for and not what happened. Counts use the same words as the pull
 request comments. A failed change shows the stack status that was read after the failure, or
-**Not started** if no job was sent. Without either, check the stack. A confirmation that was
-not accepted is under **All runs** only.
+**Not started** if no job was sent. A change that never started keeps its approved list, and
+**Run details** names the approved preview run. Without a status or **Not started**, check the
+stack. A confirmation that was not accepted is under **All runs** only.
 
 **Destructive** lists previews with removals, replacements or a stack deletion. In an
 open preview, search its resources or choose **Removals and replacements**. A banner

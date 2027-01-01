@@ -39,8 +39,9 @@ a single operator during changes. The local CLI and target stacks are separate.
 
 Replace all examples. Use the same selectors throughout. The CLI honors your AWS
 profile. Each command checks the installation account with STS and uses `AWS_REGION`
-or, if unset, `AWS_DEFAULT_REGION`. For upgrades, pause webhook and API submissions,
-drain controller and engine jobs and discard pending reviews first.
+or, if unset, `AWS_DEFAULT_REGION`. For upgrades, pause webhook and API submissions and
+drain controller and engine jobs first. What happens to reviews that are still open depends
+on the version you upgrade from, see [Open reviews after an upgrade](#open-reviews-after-an-upgrade).
 
 ```bash
 export AWS_PROFILE=my-operator AWS_REGION=eu-west-1 INSTALL_ACCOUNT=123456789012
@@ -65,7 +66,21 @@ target role trust against `ControllerRoleArn`, restrict API callers, and configu
 the GitHub issue comment webhook at `WebhookUrl` with JSON, TLS verification and
 the registered HMAC secret. Add the pull request event only if you turn on
 [automatic previews](HOSTED.md#automatic-previews). Exercise reads before enabling changes. Verify does
-not exercise the webhook, permissions, engine or targets. Replan after upgrades.
+not exercise the webhook, permissions, engine or targets.
+
+### Open reviews after an upgrade
+
+Always drain running jobs before an upgrade or a return to an earlier version. Reviews and
+prompts that wait for a person are not jobs.
+
+* **The earlier version recorded that the review was published.** Its run record has
+  `review_published`. A preview can still be applied and an open prompt can still be
+  confirmed until they expire. Every check still runs, so a new commit, a newer preview or a
+  changed registration refuses them as usual.
+* **The earlier version did not record it.** The run record lacks `review_published`. Its
+  previews and prompts cannot authorize a change. Discard them and preview again.
+
+If you are not sure, preview again. That is always safe.
 
 ### Upgrade to outcome-first results
 
@@ -87,8 +102,8 @@ stay the same.
 * **Upgrade the console on operator machines too.** The registry fields it adds are
   optional, so older runs still open.
 
-To go back, install the earlier commit under a new key and replan. Set `auto_preview` to
-`false` first. The earlier version ignores pull request events.
+To go back, drain running jobs, install the earlier commit under a new key and preview again.
+Set `auto_preview` to `false` first. The earlier version ignores pull request events.
 
 ### Upgrade to one comment for each change and folder checks
 
@@ -104,11 +119,14 @@ This upgrade needs the new ZIP only. Template parameters and IAM roles stay the 
   [registry](HOSTED.md#config0-facing-contract). The JSON block keeps its fields. If GitHub
   does not accept an edit, the result is in
   [a new comment](HOSTED.md#where-to-find-the-result-of-a-change).
-* **Open prompts keep working.** A prompt from the earlier version can still be confirmed
-  until it expires. Its result is a new comment, and the old prompt stays as it was.
+* **Open prompts keep working.** The version before this layout already recorded published
+  reviews, so its prompts can still be confirmed until they expire. The result is a new
+  comment, and the old prompt stays as it was. From an older version, see
+  [Open reviews after an upgrade](#open-reviews-after-an-upgrade).
 * **Upgrade the console on operator machines too.** The new registry fields are optional.
 
-To go back, install the earlier commit under a new key and replan. Remove any required
+To go back, drain running jobs, install the earlier commit under a new key and preview again. A
+change that is still running could end beside a comment that shows progress. Remove any required
 folder check from the branch rules first, because the earlier version does not post it.
 
 ## Remove only this controller
