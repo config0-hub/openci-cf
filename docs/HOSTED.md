@@ -69,6 +69,8 @@ before deployment. Use a dedicated test account first.
    webhook secret of at least 32 characters and a separate random STS external ID.
    Use a GitHub token restricted to this repo with contents and metadata read,
    permission to check collaborators and read PRs/reviews, and write issue comments.
+   Add **Commit statuses: write** if you want the [folder checks](#folder-checks). Everything
+   else works without it.
    Keep credentials out of git, deployment parameters and Lambda logs. Keep
    `enable_apply` false through read verification. The controller reads current
    settings per task. Use a new deployment for another repository or trigger.
@@ -176,11 +178,11 @@ cf destroy confirm 4567abcd
 ```
 
 For a signed, fresh command from an authorized operator, a syntax error or
-closed PR gets one attempted reply. Post a new comment after correcting it.
+closed PR gets one attempted reply. Post a new comment after correcting it. The reply
+names apply and destroy commands only if the registration allows them.
 Replaying a rejected comment cannot launch work after reopening the PR.
-Look for the run ID in the acceptance comment before the engine wait. The
-confirmation acknowledgement identifies the folder and grace period after
-token consumption. It does not prove dispatch or success. If a reply is
+Look for the run ID in the acceptance comment before the engine wait. After
+token consumption, the confirmation prompt changes to show the folder and grace period. It does not prove dispatch or success. If a reply is
 missing, check the registry by command comment ID before taking further action.
 If the head moved before a read, repeat the requested command on the new head.
 Keep `drift` or `report` for inspections. A plan can write a change set.
@@ -215,7 +217,10 @@ and folder, input digest, checkpoint position and sequence of predecessor IDs.
 A replacement, opposite mutation, missing terminal success or expired history
 invalidates that checkpoint and its successors. After a fresh full plan you
 can restart at step 1 on the same head. A plan alone cannot complete a missing
-checkpoint. Check the prior result and complete the indicated step first.
+checkpoint. Check the prior result and complete the indicated step first. The reply suggests
+that step only if its own gate and the gate of every later step are open. Otherwise it names
+the folder and the setting that block it. If the pipeline's preview was used or replaced, the
+reply asks for a new one before the step.
 If the checkpoint succeeded but the preview predates it, refresh the full
 pipeline plan before requesting the next step. Deployments upgrading from count-only
 checkpoints must replan and restart at step 1.
@@ -224,8 +229,10 @@ Use separate plans when resources must exist before downstream previews can run.
 
 The controller records successful publication only after GitHub accepts the
 full PR preview. A skipped, failed or oversized review cannot authorize a
-change, even after restoring the registration. Request a fresh plan after an
-upgrade because older runs lack publication evidence.
+change, even after restoring the registration. An upgrade keeps this record, so a
+published preview stays usable within its limits. Runs from a version that did not
+write the record cannot authorize a change, so request a fresh plan for them. See
+[Open reviews after an upgrade](INSTALL.md#open-reviews-after-an-upgrade).
 
 The latest successfully published PR plan must match the current target,
 commit and inputs, be under one hour old, and remain the selected plan for
@@ -260,7 +267,7 @@ Automatic previews are off. To turn them on, set `"auto_preview": true` at the t
 level of the registration secret. A missing setting or any other value means off. Then
 add **Pull requests** to the events of the existing webhook. Keep **Issue comments**, or
 commands stop working. No new IAM permission, GitHub token permission or stack
-parameter is needed.
+parameter is needed. The optional [folder checks](#folder-checks) need one token permission.
 
 Opening a pull request or pushing to it then starts the same `cf plan` for every
 registered folder the pull request changes. It runs with the preview role and has the
@@ -291,7 +298,8 @@ still has to approve, request a change and confirm it.
 * **Busy target.** If another run holds a selected target, the whole preview is skipped.
   Nothing is queued. The reply names the folder and the run that holds it. If that run is
   active, post the command from the reply after it ends. If it ended and still holds the
-  lock, its outcome is unresolved. Have an operator check it, and do not resubmit.
+  lock, its outcome is unresolved. Have an operator check it, and do not resubmit. See
+  [Skipped previews](#skipped-previews) for what happens to the reply later.
 * **A newer commit.** Each commit gets its own preview. An event for an older push is
   ignored, even if the newer push came in the same second. If GitHub still returns an older
   pull request record at that moment, the run checks the head again before it previews
@@ -372,8 +380,17 @@ Commit abc1234 · Requested by ci-service
   running. Follow the reply and do not resubmit.
 * If one folder fails, the verified results of the others stay visible. None of them can
   be changed until the whole preview succeeds.
-* If a setting blocks the apply or destroy, the reply names it and does not suggest the
-  command. The same checks still run on every request.
+* If a setting blocks the apply or destroy, the reply starts with "This preview is for
+  review only", names the setting and does not suggest the command. The same checks still
+  run on every request.
+* A config error names the file, the line and the field. The reply lists up to ten problems
+  in the file, counts the rest and never repeats a value. This includes a `template` path that
+  leaves the folder, is too long or uses characters that are not allowed. If GitHub does not return the template file, the
+  reply says that the request failed and names no line. A hosted `timeout` must be a whole
+  number of seconds from 61 to 3300. Without one, the service uses 1650.
+* An engine failure is one of a
+  fixed set of causes. Anything else says that the CloudFormation operation failed, because
+  its message can contain private data. Look in the stack events for the full text.
 * A drift reply gives a finding for each folder. A finished check is not a clean stack.
 * A preview too large for one comment is shortened. It keeps every folder's result and the
   recovery steps, then adds the removals and replacements that fit as whole entries. It
@@ -381,7 +398,8 @@ Commit abc1234 · Requested by ci-service
   1 of 2 folders, 1 unknown" covers only the folders with a verified result. A shortened
   preview cannot authorize a change.
 
-The short "accepted" comment is edited when the run ends. It says one of these:
+The short "accepted" comment of a preview, report or drift check is edited when the run
+ends. It says one of these:
 
 * **See the result comment.** The result was posted.
 * **The result was posted, but it is not a complete review.** The preview was too large for
@@ -391,10 +409,185 @@ The short "accepted" comment is edited when the run ends. It says one of these:
   change, even if it suggests one. Follow the notice. It gives the command for a new
   preview, or says not to resubmit when the outcome is unresolved.
 
-The comment stays as it was if the edit fails, or if the registered repository or trigger
-changed during the run. The service never edits a comment in another repository. It also
+The service tries an edit a second time if GitHub's answer is lost. The comment stays as it
+was if both tries fail, or if the registered repository or trigger changed during the run.
+The service never edits a comment in another repository. The comment also
 stays if the workflow is stopped from outside, because the finalizer has no GitHub access.
 Check the registry in these cases.
+
+### One comment for each change
+
+`cf apply FOLDER` and `cf destroy FOLDER` are answered with a confirmation prompt. It shows
+what will happen and where, then one command to copy.
+
+```text
+⚠️ Confirm apply of examples/demo: 1 removal, 1 replacement, 1 update
+Account 123456789012 · Region us-east-1 · Stack example
+- Remove Gone · AWS::S3::Bucket
+- Modify Swap · AWS::EC2::Instance · replaced
+To apply, post this comment before 2026-01-02 03:04:05 UTC.
+cf apply confirm 0123abcd
+Requested by ci-service · Commit abc1234 · Full preview
+```
+
+The prompt names what the change set removes or replaces. If the names do not fit, it
+counts the ones it leaves out. A warning about another unmerged pull request comes before
+the command. Full identifiers and the JSON block are under **Confirmation details**.
+
+Once the confirmation is accepted, the same comment follows the change. It shows that the
+change is confirmed, then that the job was sent, then the verified result. The next change
+gets a new comment, so the pull request keeps its history.
+
+* A refused confirmation does not touch the prompt. This includes one that is expired,
+  already used, not approved or for a busy folder. The refusal is a separate reply. It says
+  "Confirmation posted by NAME, not accepted". Only an accepted one says "Confirmed by".
+* If the folder is busy, the reply says that nothing started and which run holds the folder.
+  A busy folder never uses up a confirmation. The reply says when yours expires, that it has
+  expired, or that another run already used it. It does not promise that the confirmation will
+  be accepted later. A newer request or preview replaces it before it expires.
+* If a setting blocks the change, the busy reply says "For review only", names the setting
+  and does not suggest the command. If the folder's config cannot be read at that moment, the
+  reply suggests only a new preview.
+* A busy pipeline step is suggested again only if every earlier step is complete at that moment.
+  If one is missing, or a running apply, destroy or preview could change that, the reply suggests only
+  a new preview of the pipeline. That preview says which steps are open.
+* If an accepted change stops before its job starts, for example because the approval was
+  withdrawn during the wait, the comment says "not started". It keeps the account, the stack
+  and what was approved, apart from the outcome.
+* If the workflow is stopped from outside, the comment can still show progress. Check the
+  registry. "Nothing is proven yet" means exactly that.
+
+#### Where to find the result of a change
+
+| Comment | What it shows at the end |
+| --- | --- |
+| The confirmation prompt, in the normal case | The result |
+| A prompt that was deleted or could not be edited | The result is in a new comment. That comment links to the prompt it replaces. Once the prompt can be edited, it says that the change ended and links to the result. |
+| A prompt from a release before this layout | The prompt stays as it was. The progress and the result are in a new comment. |
+| A new comment that GitHub saved without confirming it | The service does not know its ID and cannot edit it, so it can keep showing progress. The result is in another comment for the same run. |
+
+An edit is tried at most twice at each step. If GitHub accepts none of them, the old comment can
+still show a command or progress. The new comment says that it is out of date. Its command
+cannot start the change again, because the confirmation was used. To find the result, look
+for the latest comment with the same run ID under **Run details**, or open the run in the
+[console](../README.md#read-only-operator-console). The job is never sent again because a
+comment failed. If no comment could be confirmed, the registry has the result.
+
+### Folder checks
+
+Each finished preview from the pull request posts a commit status for every folder, next to the merge button. It
+is for the exact commit that was reviewed.
+
+| Preview | Name of the check |
+| --- | --- |
+| `cf plan` | `openci-cf/plan/FOLDER` |
+| `cf plan --destroy` | `openci-cf/destroy-plan/FOLDER` |
+
+GitHub ignores case in these names. If two registered folders differ only by case, each
+name ends with a short suffix.
+
+* **Green** means that the folder succeeded, every other folder in the same preview
+  succeeded and the full review is on the pull request. It does not mean that the change is
+  small. The text of the check counts removals and replacements.
+* **Red** covers every other result for a known folder. The folder failed, another folder
+  failed, the review was too large, the folder was busy, or the preview was interrupted or is
+  unresolved. The text says which.
+* There is no pending check, because a stopped workflow could never finish it. After another
+  preview of the same commit starts, the check shows the earlier result until the new one ends.
+* A preview sends its checks before it lets go of its folders, so a newer preview of the folder
+  can only report after it. The one exception is a check whose answer was lost, which GitHub
+  could still save late. So the folders are held until the last check is sent. This is normally a
+  few seconds. If GitHub does not answer, 20 folders can take several minutes. A command in that time
+  finds them in use. If the checks fail, the folders are released all the same.
+* A preview that was skipped for a busy folder leaves a folder's check to the run that held it, if
+  that run is the same kind of preview of the same commit on the same pull request. This is decided
+  for each folder, because several runs can hold the folders of one request. It does not matter
+  which of them ends first. A check from a later preview of the folder stays as well. Every other
+  folder in the request gets a red check. So does a folder whose holder was stopped or has an
+  unresolved result.
+* The service starts new checks for as long as its controller has time. The controller stops after
+  eight minutes. With 90 seconds left, the service starts no more checks, so that it can save the run
+  and release the folders. A check that is already on its way then can use part of that time. Checks
+  that did not fit are not sent later.
+
+Some previews post no check. An earlier check for the same commit then stays as it was, even
+if it is green. It describes the earlier preview, not the one that failed.
+
+| No check because | What to do |
+| --- | --- |
+| The service could not tell which folders to preview. It could not read the pull request's files or the pipeline file, or an automatic or pipeline preview was refused before that. | Read the reply, correct the cause and preview again. |
+| An automatic preview found more than 20 changed folders. It previews none of them. | Comment `cf plan FOLDER,FOLDER` with up to 20 folders at a time. |
+| The pull request changes no registered folder. | Nothing to do. |
+| That folder is not registered. Registered folders in the same command get a red check. | Correct the name, or ask an operator to register the folder. |
+| The same preview of that folder is already running. | Wait. The running one posts the check. Other folders in your request can get a red check. |
+| The run was stopped from outside. If it was sending its checks at that moment, a green one can remain. | Check the run in the registry. Preview again once it is resolved. |
+| The preview was started through the API and not from the pull request. | Comment `cf plan FOLDER` on the pull request. |
+| GitHub refused the token. | The "accepted" comment says so. Check the token's permission, then preview again. |
+| GitHub did not confirm the status. | The "accepted" comment says so. Preview again. |
+| The controller ran out of time before it sent every check. | The "accepted" comment says so. This has nothing to do with the token. Preview again, with fewer folders at a time if there are several. |
+
+A preview refused before the "accepted" comment, for example for a busy folder, records a missing
+check only in the registry. `checks_missing` lists the folders and `checks_causes` says why, with
+`refused`, `unconfirmed` or `no_time`.
+
+If the same preview was stopped and its result is unresolved, it still holds the folder. A
+new preview is refused and its check is red. Do not resubmit. Follow
+[Dispatch and recovery](#dispatch-and-recovery), then preview again.
+
+A check is never an approval. The registry has the current state, and apply and destroy
+always check it.
+
+To turn the checks on, give the service's GitHub token **Commit statuses: write** for this
+repository. Nothing else changes. Without the permission GitHub refuses the check, previews
+work as before, and the "accepted" comment says that GitHub refused the token.
+
+You can make a check required in the branch rules. **Require a folder's check only if every
+pull request previews that folder.** A pull request that never previews the folder has no
+such check, and GitHub then waits for it. A required check is not an approval. Apply and
+destroy keep their own gates, which do not read these checks.
+
+### Skipped previews
+
+A preview that was skipped for a busy folder leaves a notice. It gives the time and the commit of
+the request and the run that held the folder then. It asks you to look for a later result first,
+so it stays true even if it is never edited.
+
+When later previews on the same pull request have posted a result for every folder in the notice,
+the notice is edited to link to them. If the folders got their results from different previews,
+each folder has its own link. A failed preview is a result as well, for example one with a config
+error. A result for an older commit does not count, and neither does an unresolved one or one from
+before the skip. The notice keeps its warning about a removed config. Notices from other
+pull requests are not touched, and a preview never changes the notice of a destroy preview. Drift
+checks and stack reports that were skipped work the same way.
+
+If two commits are previewed within the same second, the order in which the runs reached the
+folder decides which one is newer. Edits use the time that the controller has left. An edit that
+fails or does not fit is tried again after the next preview of the same kind. Without one, the
+notice stays as it was. It also stays if the workflow is stopped from outside, or if the registry did
+not save the notice.
+
+The service follows up to 100 open notices for each pull request and kind of preview. When
+there are more, the oldest one is edited to say that it is no longer updated. Each notice is followed
+for 90 days from its own request, however old the pull request is. After that it stays as it was.
+
+### Apply and destroy history
+
+The [operator console](../README.md#read-only-operator-console) lists applies and destroys
+with who requested and who confirmed them, the status CloudFormation reported and the list
+that was approved. Use the **Applies and destroys** filter. A failed change says what is
+known about it:
+
+* **Failed** with a stack status, such as `UPDATE_ROLLBACK_COMPLETE`. The worker read that
+  status after the change failed.
+* **Not started.** No job was sent to the engine. The approved list and the approved preview run
+  stay in the record. They say what was asked for, not what happened.
+* **Failed** alone. A job was sent, but the run has no verified stack status. Check the stack.
+* **Do not resubmit.** The outcome is unknown.
+
+A confirmation that was not accepted is listed under **All runs** as "Apply confirmation" or
+"Destroy confirmation". It is not in the filter, because it changed nothing.
+
+The console is read only and runs on the operator's computer, so comments do not link to it.
 
 ### Last apply from an unmerged pull request
 
@@ -414,7 +607,7 @@ CLI, from Config0 or finished by hand in AWS are not recorded.
 
 | Topic | OpenCI Terraform | OpenCI CloudFormation |
 | --- | --- | --- |
-| Change detail | Plan text. The console can show old and new values, with sensitive ones hidden. | Action, replacement, scope and policy action from the change set. No old and new values. |
+| Change detail | Plan text. The console can show old and new values, with sensitive ones hidden. | Action, replacement, scope and policy action from the change set. No old and new values, so a new setting cannot be marked as not set before. A new stack is named as such. |
 | Replacement | The plan says which resources are replaced. | Some replacements are conditional and counted separately. CloudFormation does not settle them before execution. |
 | Destroy preview | A saved destroy plan lists the deletions. | A resource inventory. It is not a prediction. |
 | Automatic preview | On by default for a new standalone repository. Creates a plan file. | Off unless enabled. Writes a change set and can reserve a new stack name. |
@@ -450,7 +643,19 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   succeeded, failed and infrastructure_error. The latter three are terminal.
   Folder rows include sanitized plan or status evidence and the engine ID.
   Preview comments no longer contain the plan as JSON. Read it from these rows.
-  No openci-tf policy checks are synthesized.
+  No openci-tf policy checks are synthesized. Runs can also carry the optional fields
+  `change_comment_id`, `replaced_comment_id`, `progress_comment_id`, `result_comment_id`,
+  `checks_missing`, `checks_causes`, `target_revisions`, `target_holders` and `busy`. After a skip,
+  `target_holders` has the run that held each busy folder. `change_comment_id` is the comment that follows a change. It
+  differs from the prompt if `replaced_comment_id` names the prompt, or if the prompt is from
+  an earlier release. A change that succeeded has no `result_comment_id`. Its result is in
+  `change_comment_id`. If that comment could not be edited at the end, the result is in a later
+  comment with the same run ID, and the registry does not record which one. Take the outcome
+  from `status` and the folder rows, never from a comment. A confirmed change that stopped
+  before its dispatch keeps `approved` in its folder row and has no `execution_id`.
+  `notice#<digest>/meta` rows hold skipped notices and the latest preview results. Such a row expires
+  with the newest run that wrote to it. This does not extend any run, and a notice in it is ignored
+  once its own run has expired.
 * For `gitops/pr_machine.py`, change the command prefix to `cf` in the openci-cf
   adapter. Match numeric `command_comment_id` exactly, with
   `notification_target.type=github_pr` and PR number. A destroy plan uses
@@ -459,7 +664,10 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   success. An automatic preview has no `command_comment_id`. It carries
   `trigger_event` with `opened` or `synchronize`. In the confirmation prompt,
   parse the fenced JSON fields `intent_id`, `confirm_token`,
-  `expires_at`, `pipeline` and `step`. Confirm only after reading
+  `expires_at`, `pipeline` and `step`. The block is under **Confirmation details**, is the
+  only JSON block in the comment and stays there when the comment later shows the result.
+  A comment that replaces the prompt has no JSON block.
+  Match `consumer` on the intent to know whether the token was used. Confirm only after reading
   `intent#<token>/meta` and matching source run, action, PR, trigger, head,
   folder or checkpoint and pipeline digest. The digest is SHA-256 of compact
   JSON arrays of folder groups in forward order, matching `gitops/records.py`.

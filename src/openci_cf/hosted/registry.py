@@ -28,9 +28,9 @@ class Conflict(Exception):
 
 
 class TargetBusy(Failure):
-    def __init__(self, owner):
+    def __init__(self, target):
         super().__init__("Target busy")
-        self.owner = owner
+        self.owner, self.revision = target["owner"], target["revision"]
 
 
 def target_taken(exc):
@@ -82,7 +82,7 @@ class Registry:
             condition["ExpressionAttributeValues"].update({":unused": False, ":now": now})
         if "status" in row:
             row["status_rank"] = STATUS_RANK[row["status"]]
-        if row["pk"].startswith(("run#", "intent#")):
+        if row["pk"].startswith(("run#", "intent#", "notice#")):
             row.setdefault("created_at", now)
             row.setdefault("expire_ttl", row["created_at"] + 90 * 86400)
         update = dict(row, revision=revision + 1, updated_at=now)
@@ -155,7 +155,7 @@ class Registry:
         pk = "stack#" + identity
         target = self.get(pk) or {"pk": pk, "sk": "meta"}
         if "owner" in target:
-            raise TargetBusy(target["owner"])
+            raise TargetBusy(target)
         target.update(owner=run["run_id"])
         try:
             self.put(target, lock_run=run)
@@ -163,10 +163,10 @@ class Registry:
             if not target_taken(exc):
                 raise
             # Another run changed the target after the read. Report its holder, never retry.
-            owner = (self.get(pk) or {}).get("owner", run["run_id"])
-            if owner == run["run_id"]:
+            current = self.get(pk) or {}
+            if current.get("owner", run["run_id"]) == run["run_id"]:
                 raise
-            raise TargetBusy(owner) from None
+            raise TargetBusy(current) from None
         return target
 
     def owned(self, run, identity):

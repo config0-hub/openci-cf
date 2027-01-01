@@ -74,13 +74,14 @@ def previewed(h, command="cf plan " + FOLDER):
     return "run#" + h.run_id
 
 
-def lose_reply(monkeypatch, h, words):
+def lose_reply(monkeypatch, h, words, edits=False):
     """GitHub publishes the comment, but its response never arrives."""
     call = h.github
 
     def lost(path, body=None, *method):
         result = call(path, body, *method)
-        if path == "issues/7/comments" and words in body["body"]:
+        known = path == "issues/7/comments" or (edits and path.startswith("issues/comments/"))
+        if known and words in body["body"]:
             raise OSError("private")
         return result
 
@@ -418,7 +419,13 @@ def test_lost_lock_names_the_holder(auto, monkeypatch, holder_ended):
     assert h.step("prepare")["folders"] == []
     run = h.db.get("run#" + h.run_id)
     assert run["status"] == "failed" and run["reason"] == "Target busy"
-    assert run["busy"] == {"folder": FOLDER, "run_id": holder, "active": not holder_ended}
+    assert run["busy"] == {
+        "folder": FOLDER,
+        "run_id": holder,
+        "active": not holder_ended,
+        "action": "plan",
+        "pr_number": 7,
+    }
     text = h.comments[-1]
     assert f"Preview skipped for `{FOLDER}`. Target busy" in text and "Nothing was queued" in text
     assert ("Do not resubmit" in text) is holder_ended
@@ -598,10 +605,10 @@ def test_lost_apply_response_does_not_question_the_change(host, monkeypatch):
     h = host
     h.run("cf plan " + FOLDER)
     h.run("cf apply " + FOLDER)
-    lose_reply(monkeypatch, h, "Apply complete")
+    lose_reply(monkeypatch, h, "Apply complete", edits=True)
     run = h.run("cf apply confirm " + h.token())
     assert run["notification_failed"] and h.stack.called == "CREATE"
-    text = h.edits[run["progress_comment_id"]]
+    text = h.edits[run["change_comment_id"]]
     assert "could not be confirmed. Check the run registry." in text
     assert "cannot authorize" not in text and "cf plan" not in text
 
@@ -682,7 +689,8 @@ def test_result_receives_a_closed_change_gate(host, monkeypatch, verb, gate, rea
     assert "change_blocked" not in h.db.get(run["pk"], folder_key(FOLDER))
     if gate:
         h.run(f"cf {verb} {FOLDER}", "failed")
-        assert seen[0] in h.comments[-1]
+        assert review.plain(seen[0]) in h.comments[-1] and seen[0] not in h.comments[-1]
+        assert h.db.get("run#" + h.run_id)["reason"] == seen[0]
 
 
 @pytest.mark.parametrize("status", ["REVIEW_IN_PROGRESS", "DELETE_IN_PROGRESS", "DELETE_COMPLETE"])

@@ -1,5 +1,6 @@
 """Describe verified CloudFormation evidence in Markdown. No run state, I/O or raw engine output."""
 
+import re
 from datetime import datetime, timezone
 
 # Native resource changes grouped by risk, most destructive first.
@@ -17,6 +18,19 @@ def code(value):
     """Keep external text on one line and inside its code span."""
     text = "".join(c if c.isprintable() else " " for c in str(value))
     return "`" + text.replace("`", "'") + "`"
+
+
+def plain(reason):
+    """Explain a closed gate in the operator's words. The registry keeps the short reason."""
+    if reason == "Mutations disabled":
+        return "Applies and destroys are turned off for this service (`enable_apply`)"
+    match = re.fullmatch(r"Folder (`[^`]+`) blocks `(apply|destroy)\.allow`", reason)
+    if match:
+        return f"The config of {match[1]} does not allow {match[2]} (`{match[2]}.allow`)"
+    match = re.fullmatch(r"Target blocks (apply|destroy) for (`[^`]+`)", reason)
+    if match:
+        return f"The service's registration does not allow {match[1]} for {match[2]}"
+    return reason
 
 
 def count(number, noun):
@@ -121,6 +135,34 @@ def entries(plan):
 def fence(plan, lines):
     # An inventory does not say what AWS will delete, so it has no change color.
     return f"```{'text' if 'resources' in plan else 'diff'}\n" + "\n".join(lines) + "\n```"
+
+
+def named(plan, room):
+    """Name what a change removes or replaces, or what a destroy's inventory holds, in the room left."""
+    lines = entries(plan)
+    if "resources" not in plan:
+        # Entries are sorted, so the destructive ones are at the front.
+        lines = lines[: sum(tally([plan])[name] for name in DESTRUCTIVE)]
+    shown = []
+    room -= 100  # The fence and the notice below
+    for line in lines[:OPEN_LINES]:
+        room -= len(line) + 1
+        if room < 0:
+            break
+        shown.append(line)
+    parts = [fence(plan, shown)] if shown else []
+    if len(shown) < len(lines):
+        parts.append(f"{len(lines) - len(shown)} of {len(lines)} entries are not shown here.")
+    return "\n\n".join(parts)
+
+
+def moment(seconds):
+    return f"{datetime.fromtimestamp(seconds, timezone.utc):%Y-%m-%d %H:%M:%S} UTC"
+
+
+def link(repo, pr, comment_id):
+    """GitHub's own address of a comment that it confirmed."""
+    return f"https://github.com/{repo}/pull/{pr}#issuecomment-{comment_id}"
 
 
 def folded(title, body):

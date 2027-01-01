@@ -74,6 +74,14 @@ Local report and drift results go to stdout and have no journal history.
 4. Use / to search, arrow keys to move between runs, Enter to open, Escape to
    return and ? for shortcuts. On narrow screens use **Filters** for sorting.
 
+**Applies and destroys** lists confirmed changes with who requested and who confirmed them.
+The status CloudFormation reported is the outcome. The approved list is shown apart, because
+it says what was asked for and not what happened. Counts use the same words as the pull
+request comments. A failed change shows the stack status that was read after the failure, or
+**Not started** if no job was sent. A change that never started keeps its approved list, and
+**Run details** names the approved preview run. Without a status or **Not started**, check the
+stack. A confirmation that was not accepted is under **All runs** only.
+
 **Destructive** lists previews with removals, replacements or a stack deletion. In an
 open preview, search its resources or choose **Removals and replacements**. A banner
 appears when an unmerged pull request last applied the stack. Skipped automatic previews
@@ -166,7 +174,7 @@ Use a quoted 12-digit `aws_account_id`, `aws_default_region`, and `stack_name`.
 | `capabilities` | Explicit list from `CAPABILITY_IAM`, `CAPABILITY_NAMED_IAM`, `CAPABILITY_AUTO_EXPAND`. Defaults to empty. |
 | `output_keys` | List or comma-separated names, distinct after Config0 snake-case conversion. Defaults to empty. Only select nonsecret string outputs. |
 | `cloudformation_stack_id` | Full recorded commercial-partition stack ARN for an existing stack when starting with an empty registry. Standalone operator input only. Must match the account, region, name and any stored ARN. No discovery or adoption by name. |
-| `timeout` | Positive seconds per phase, default 1650. SDK calls already in flight can outlast the polling deadline. |
+| `timeout` | Positive seconds per phase, default 1650. The hosted service accepts 61 to 3300. SDK calls already in flight can outlast the polling deadline. |
 | `apply.allow`, `destroy.allow` | Independent booleans, both default false. See the example for nested syntax. |
 
 * The operator supplies a comma-separated account allowlist in

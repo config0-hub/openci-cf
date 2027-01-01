@@ -122,7 +122,7 @@ test('mixed previews keep folder results and evidence without authorizing a chan
     assert.equal(bad.execution,'Failed')
     assert.deepEqual([good,bad].filter(r=>r.failed),[bad])
     assert.equal(context.detailFor([good,bad],'abc').execution,'Failed')
-    assert.match(context.result(good),action==='plan'?/\+1.*Overall run failed/s:/1 listed.*Overall run failed/s)
+    assert.match(context.result(good),action==='plan'?/\+1.*Overall run failed/s:/1 resource listed.*Overall run failed/s)
     assert.match(context.evidence(good),/cannot authorize/)
     assert.match(context.evidence(good),action==='plan'?/change set/:/Inventory/)
     assert.match(context.nextStep(good),/Overall run failed/)
@@ -145,7 +145,7 @@ test('completed folders keep the overall preview visible until the run succeeds'
         assert.equal(row.running,pending)
         assert.equal(row.failed,failed)
         assert.equal(row.attention,failed||action==='plan_destroy')
-        assert.match(context.result(row),action==='plan'?/\+1/:/1 listed/)
+        assert.match(context.result(row),action==='plan'?/\+1/:/1 resource listed/)
         if(status!=='succeeded')assert.match(context.evidence(row),/Folder · Completed.*cannot authorize/s)
         for(const text of [context.result(row),context.targetHistory(row),context.nextStep(row)]){
           if(status==='succeeded')assert.doesNotMatch(text,/Overall run/)
@@ -176,6 +176,87 @@ test('a failed confirmation keeps the verified stack outcome separate from the r
       assert.doesNotMatch(context.result(other)+context.nextStep(other),/DELETE_COMPLETE|UPDATE_COMPLETE/)
     }
   }
+})
+
+test('comments and console count the same plan in the same words',()=>{
+  for(const {plan,outline} of require('./plan_outlines.json'))assert.equal(context.outline(rows(plan)[0]),outline)
+})
+
+test('a confirmed change shows who did it, the outcome and what was approved apart',()=>{
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+  const plain=html=>html.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
+  const changes=[{Action:'Remove',LogicalResourceId:'Gone'},{Action:'Modify',Replacement:'Conditional',LogicalResourceId:'Db'}]
+  const change={action:'apply',request_only:false,folder:'a',actor:'<b>',requester:'ann',changes,
+    folder_status:'succeeded',stack_status:'UPDATE_COMPLETE',before:{StackStatus:'NOT_FOUND'}}
+  const [done,destroyed,failed,running,request,plan]=rows(change,
+    {...change,action:'destroy',changes:undefined,resources:[{LogicalResourceId:'X'}],before:{StackStatus:'CREATE_COMPLETE'},stack_status:'DELETE_COMPLETE'},
+    {...change,status:'failed',folder_status:'failed',stack_status:undefined},
+    {...change,status:'running',folder_status:'running',stack_status:undefined},
+    {...change,request_only:true},{...change,action:'plan'})
+  const matches=js('filters').runs.find(([key])=>key==='changes')[2]
+  assert.deepEqual([done,destroyed,failed,running,request,plan].map(matches),[true,true,true,true,false,false])
+  assert.match(plain(context.result(done)),/UPDATE_COMPLETE Approved · 1 removal, 1 conditional replacement/)
+  assert.match(plain(context.evidence(done)),/CloudFormation reported UPDATE_COMPLETE\. The approved change set listed 1 removal, 1 conditional replacement\. The result does not say which conditional replacements happened/)
+  assert.match(plain(context.evidence(done)),/Approved change set.*No stack before the preview/)
+  assert.match(plain(context.result(destroyed)),/DELETE_COMPLETE Approved · 1 resource listed/)
+  assert.match(js('people')(done),/Requested by.*ann.*Confirmed by.*&lt;b&gt;/)
+  assert.match(context.row(done),/&lt;b&gt; confirmed, ann requested/)
+  // An approved list must never read as a result.
+  assert.match(context.evidence(failed),/No completed result is recorded\. The approved change set/)
+  assert.match(context.evidence(running),/no verified result yet\. The approved change set/)
+  for(const r of [failed,running])assert.doesNotMatch(context.evidence(r),/CloudFormation reported/)
+})
+
+test('a failed change says whether it ended, never started or has no recorded status',()=>{
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+  const plain=html=>html.replace(/<wbr>/g,'').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
+  const change={action:'apply',request_only:false,folder:'a',actor:'bob',requester:'ann',status:'failed',folder_status:'failed'}
+  const [ended,idle,unknown,uncertain]=rows(
+    {...change,ended_status:'UPDATE_ROLLBACK_COMPLETE',changes:[{Action:'Add'}]},{...change,not_started:true},change,
+    {...change,status:'infrastructure_error',folder_status:'infrastructure_error',reconciliation:'Do not resubmit.'})
+  assert.match(plain(context.result(ended)),/Failed · UPDATE_ROLLBACK_COMPLETE/)
+  assert.match(plain(context.evidence(ended)),/Apply · Failed · UPDATE_ROLLBACK_COMPLETE.*The change failed\. CloudFormation reported UPDATE_ROLLBACK_COMPLETE\. The approved change set/)
+  assert.match(plain(context.result(idle)),/Not started/)
+  assert.match(plain(context.evidence(idle)),/Apply · Not started.*did not start\. No job was sent/)
+  assert.match(plain(context.evidence(unknown)),/Apply · Failed No completed result is recorded/)
+  for(const r of [unknown,uncertain])assert.doesNotMatch(context.evidence(r),/CloudFormation reported|did not start/)
+  assert.match(context.result(uncertain),/Do not resubmit/)
+  for(const r of [ended,idle])assert.ok(context.nextStep(r).includes(r.outcome)&&context.row(r).includes(r.outcome))
+  // The heading, the links and the history say the same as the result.
+  const headings=[ended,idle,unknown,uncertain].map(r=>plain(js('pair')(r)).trim())
+  assert.deepEqual(headings,['Failed · UPDATE_ROLLBACK_COMPLETE','Not started','Failed','Unresolved'])
+  for(const heading of headings)assert.ok(plain(context.targetHistory(ended)).includes(heading))
+  const matches=js('filters').runs.find(([key])=>key==='changes')[2]
+  assert.ok([ended,idle,unknown,uncertain].every(matches)&&ended.failed&&idle.failed)
+  // A change stopped before its job keeps the approved list and its preview, and claims no result.
+  const [stopped]=rows({...change,not_started:true,operation:'UPDATE',source_run_id:'preview-1',arn:'arn:stack',
+    changes:[{Action:'Remove',LogicalResourceId:'Gone'},{Action:'Modify',Replacement:'Conditional',LogicalResourceId:'Db'}]})
+  const text=plain(context.evidence(stopped))
+  assert.match(text,/did not start\. No job was sent to the engine\. The approved change set listed 1 removal, 1 conditional replacement\./)
+  assert.match(text,/Approved UPDATE change set.*Gone/)
+  assert.doesNotMatch(text,/happened|CloudFormation reported/)
+  assert.match(context.record(stopped),/Approved preview run.*preview-1/)
+})
+
+test('a confirmation that was not accepted is never listed as a confirmed change',()=>{
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+  const post={action:'destroy',request_only:false,folder:'',actor:'<b>',status:'failed',confirmation:'refused'}
+  const [refused,unverified,pending,busy]=rows(post,{...post,status:'infrastructure_error',confirmation:'unverified'},
+    {...post,status:'accepted',confirmation:'pending'},{...post,skipped:'target_busy',busy_folder:'a',busy_run:'owner'})
+  const matches=js('filters').runs.find(([key])=>key==='changes')[2]
+  for(const r of [refused,unverified,pending,busy]){
+    assert.ok(!r.confirmed&&!matches(r))
+    assert.equal(r.verb,'Destroy confirmation')
+    assert.match(context.record(r),/Confirmation posted by.*&lt;b&gt;/)
+    assert.doesNotMatch(context.record(r)+context.row(r),/Confirmed by|&lt;b&gt; confirmed/)
+  }
+  assert.match(context.result(refused),/Confirmation refused/)
+  assert.match(js('pair')(refused),/class="status bad".*Confirmation refused/)
+  assert.match(context.evidence(refused),/was not accepted\. It started no change/)
+  assert.match(context.evidence(unverified),/could not finish checking/)
+  assert.match(context.evidence(pending),/checking this confirmation/)
+  assert.match(context.evidence(busy),/Target busy.*Nothing ran/s)
+  assert.ok(refused.failed&&unverified.failed&&pending.running&&!busy.failed)
 })
 
 test('partial report distinguishes stack evidence, folder outcomes and overall failure',()=>{
@@ -305,12 +386,12 @@ test('missing evidence is never shown as zero or as healthy',()=>{
   assert.deepEqual([dynamic.attention,imported.attention],[true,false])
   for(const state of ['REVIEW_IN_PROGRESS','DELETE_IN_PROGRESS','NOT_FOUND']){
     const [r]=rows({...preview,action:'plan_destroy',stack_status:state,before:{StackStatus:state},resources:[]})
-    assert.equal(plain(r),state+' · inventory not read')
+    assert.equal(plain(r),(state==='NOT_FOUND'?'the stack is already absent':'stack status')+` (${state}), inventory not read`)
     assert.match(context.evidence(r),/Not read/)
     assert.doesNotMatch(context.evidence(r),/0 listed/)
   }
   const [read]=rows({...preview,action:'plan_destroy',before:{StackStatus:'CREATE_COMPLETE'},resources:[]})
-  assert.equal(plain(read),'0 listed')
+  assert.equal(plain(read),'0 resources listed')
   const report={action:'report',folder:'a',folder_status:'succeeded'}
   const [bad,good]=rows({...report,stack_status:'ROLLBACK_FAILED'},{...report,stack_status:'UPDATE_COMPLETE'})
   assert.match(context.result(bad),/class="risk".*ROLLBACK_FAILED/)
@@ -333,6 +414,7 @@ test('automatic previews, skips and unmerged applies are labelled safely',()=>{
   assert.match(context.result(skip),/No registered folder/)
   assert.ok(!skip.attention)
   assert.match(context.evidence(busy),/Nothing ran or was queued.*&lt;a&gt;.*owner/s)
+  assert.match(context.evidence({...busy,busy_action:'apply',busy_pr_number:5}),/owner<\/code> \(apply from PR #5\)/)
   // A skipped preview ran nothing, so it is neither failed nor unknown.
   assert.deepEqual([busy.execution,busy.failed,busy.attention,busy.overall],['Skipped',false,true,''])
   const several=rows(...['a','b'].map(folder=>({run_id:'4',folder,folder_key:'.'+folder,status:'failed',skipped:'target_busy'})))

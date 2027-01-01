@@ -17,13 +17,28 @@ COMMENT_LIMIT = 60000
 FILE_LIMIT = 3000
 # GitHub compares two commits with at most 300 files and does not say when it left some out.
 COMPARE_LIMIT = 300
-# Half of the controller's Lambda timeout, so slow answers still leave time for the reply.
+# The controller's Lambda timeout, see infra/hosted.yaml.
+CONTROLLER_SECONDS = 480
+# Half of it, so slow answers still leave time for the reply.
 FILE_SECONDS = 240
+# No optional request starts with less time left. It covers what follows the last one: that request's own
+# timeouts, saving the run, releasing up to 20 folders and editing one comment twice.
+SPARE_SECONDS = 90
 READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
+# The shortest and longest job the engine accepts, see transport.credentials.
+TIMEOUTS = (61, 3300)
 
 
 class ClosedPullRequest(Failure):
     pass
+
+
+class Refused(Failure):
+    """GitHub does not let this token do this."""
+
+
+class Unreadable(ValueError):
+    """A config that cannot be read at all. Its text names the place and never quotes the file."""
 
 
 def digest(value):
@@ -102,11 +117,21 @@ class DataLoader(config.Loader):
 
 
 class GitHub:
-    def __init__(self, settings):
+    def __init__(self, settings, context=None):
         self.settings = settings
+        self.context = context
+        self.started = time.monotonic()
         self.repo = settings["repo"]
         self.states = {}
         require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo), "Invalid registration")
+
+    def spare(self):
+        """Tell whether the controller has time for one more optional request."""
+        if self.context:
+            left = self.context.get_remaining_time_in_millis() / 1000
+        else:
+            left = CONTROLLER_SECONDS - (time.monotonic() - self.started)
+        return left > SPARE_SECONDS
 
     def request(self, suffix, body=None, method=None):
         method = method or ("GET" if body is None else "POST")
@@ -123,6 +148,8 @@ class GitHub:
                 },
             )
             response = conn.getresponse()
+            if response.status in (401, 403, 404):
+                raise Refused("GitHub request failed")
             require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
             # A comparison includes patches, and a tree names every file. Larger answers fail to parse.
             return json.loads(response.read(2**25))
@@ -177,7 +204,33 @@ class GitHub:
         return self.request(f"issues/{pr}/comments", {"body": text})
 
     def edit(self, comment_id, text):
-        self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+        require(len(text) < COMMENT_LIMIT, "Review too large")
+        call = (f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+        try:
+            self.request(*call)
+        except Refused:
+            raise
+        except READ_ERRORS:
+            # GitHub may have saved it and lost the answer. The same text can be set once more.
+            self.request(*call)
+
+    def statuses(self, sha, items):
+        """Post finished commit statuses. Return the cause for each folder whose status is missing."""
+        missing = {}
+        refused = False
+        for folder, status in items:
+            if refused:
+                # One refusal answers for the token. Any other failure says nothing about the next folder.
+                missing[folder] = "refused"
+            elif not self.spare():
+                missing[folder] = "no_time"
+            else:
+                try:
+                    self.request(f"statuses/{sha}", status)
+                except READ_ERRORS as exc:
+                    refused = isinstance(exc, Refused)
+                    missing[folder] = "refused" if refused else "unconfirmed"
+        return missing
 
     def pull_state(self, pr):
         """Read an earlier PR once. Any failure is unknown, never merged."""
@@ -278,11 +331,33 @@ class GitHub:
 
     def config(self, sha, folder, template):
         root = path(folder) + "/.openci_cf/"
-        data = yaml.load(self.file(sha, root + "config.yaml"), DataLoader)
-        cfg = config.parse(data, template, lambda name: self.file(sha, root + path(name)))
+        text = self.file(sha, root + "config.yaml")
+        try:
+            data = yaml.load(text, DataLoader)
+        except yaml.MarkedYAMLError as exc:
+            # The parser's own message can quote the file.
+            mark = exc.problem_mark or exc.context_mark
+            place = f" at line {mark.line + 1}" if mark else ""
+            raise Unreadable(f"`{root}config.yaml` is not valid YAML{place}") from None
+        except Failure as exc:
+            raise Failure(f"`{root}config.yaml`: {exc}") from None
+
+        def read_template(name):
+            try:
+                place = root + path(name)
+            except Failure:
+                raise config.InvalidPath(
+                    "`template` must be a relative path inside `.openci_cf/`, without `..`. Use letters, "
+                    "digits, `.`, `_` and `-` in each name, and at most 192 characters"
+                ) from None
+            return self.file(sha, place)
+
+        try:
+            cfg = config.parse(data, template, read_template, TIMEOUTS)
+        except config.Problems as exc:
+            report = exc.located(f"`{root}config.yaml`", text)
+            raise (Unreadable if exc.unreadable else Failure)(report) from None
         binding = self.settings["targets"][folder]
-        require(
-            binding["identity"] == cfg["identity"] and 61 <= cfg["timeout"] <= 3300, "Target mismatch"
-        )
+        require(binding["identity"] == cfg["identity"], "Target mismatch")
         cfg["pin"] = digest([cfg["pin"], binding, self.settings["roles"], self.settings["external_id"]])
         return cfg

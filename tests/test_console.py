@@ -3,6 +3,7 @@
 import io
 import json
 import sqlite3
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -11,8 +12,11 @@ from conftest import ACCOUNT, ARN, CHANGE, REGION, describe, preview, review
 from test_engine import staged_delete
 from test_hosted import FOLDER
 
+from openci_cf.cloudformation import SETTLED_ERRORS
 from openci_cf.console import snapshot
 from openci_cf.hosted.registry import folder_key
+from openci_cf.hosted.report import ENDED
+from openci_cf.hosted.review import outline
 
 pytest_plugins = ["test_hosted"]
 
@@ -138,6 +142,93 @@ def test_unresolved_dispatch_warning(host, monkeypatch):
     assert "reason" not in row
 
 
+def change_row():
+    """Return the newest confirmation attempt as the browser receives it."""
+    rows = snapshot("runs", "demo", None)[1]["runs"]
+    return next(r for r in rows if r.get("request_only") is False)
+
+
+@pytest.mark.parametrize(
+    "operation,status", [("UPDATE", "UPDATE_ROLLBACK_COMPLETE"), ("CREATE", "ROLLBACK_COMPLETE")]
+)
+def test_failed_change_reports_its_verified_stack_status(host, monkeypatch, operation, status):
+    h = host
+    if operation == "UPDATE":
+        h.target["stack_id"], h.stack.status = ARN, "CREATE_COMPLETE"
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    execute = h.stack.execute_change_set
+
+    def roll_back(**kwargs):
+        execute(**kwargs)
+        h.stack.status, h.runner_exit = status, 1
+
+    monkeypatch.setattr(h.stack, "execute_change_set", roll_back)
+    h.run("cf apply confirm " + h.token(), "failed")
+    row = change_row()
+    assert row["ended_status"] == status and "not_started" not in row and "confirmation" not in row
+    assert "stack_status" not in row and "reason" not in row
+    assert f"Stack execution ended in {status}" in h.comments[-1] and "Apply failed" in h.comments[-1]
+
+
+def test_change_refused_during_grace_never_started(host):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    h.run_id = h.accept(h.hook("cf apply confirm " + h.token()))["run_id"]
+    h.now += h.step("prepare")["wait"]
+    h.approved = False
+    h.step("submit", folder=FOLDER)
+    h.step("finish")
+    row = change_row()
+    assert row["not_started"] is True and "ended_status" not in row and "confirmation" not in row
+    assert "Apply not started" in h.comments[-1] and "Confirmed by" in h.comments[-1]
+
+
+@pytest.mark.parametrize("reason", ["Stack changed", "Requested stack output missing"])
+def test_settled_failure_without_a_status_claims_neither(host, reason):
+    """A missing output can follow a completed change, so the job's failure alone proves no status."""
+    run, _ = host.db.accept(
+        host.settings, "github", "1", {"action": "apply", "confirm": "a", "folders": [FOLDER]}
+    )
+    run.update(status="failed", jobs=[FOLDER])
+    host.db.put(run)
+    row = {"pk": run["pk"], "sk": folder_key(FOLDER), "folder": FOLDER, "status": "failed"}
+    host.db.put(dict(row, dispatch_possible=True, reason=reason))
+    assert not {"ended_status", "not_started", "reconciliation"} & set(change_row())
+    assert reason not in str(change_row())
+
+
+@pytest.mark.parametrize("cause", ["wrong", "expired", "unapproved", "unread", "waiting"])
+def test_refused_confirmation_is_not_a_confirmed_change(host, monkeypatch, cause):
+    h = host
+    h.run("cf plan " + FOLDER)
+    h.run("cf apply " + FOLDER)
+    token = "00000000" if cause == "wrong" else h.token()
+    h.now += 900 if cause == "expired" else 0
+    h.approved = cause != "unapproved"
+    if cause == "waiting":
+        h.accept(h.hook("cf apply confirm " + token))
+    else:
+        if cause == "unread":
+            call = h.github
+
+            def lost(path, *args):
+                if path.startswith("pulls/7/reviews"):
+                    raise OSError("private")
+                return call(path, *args)
+
+            monkeypatch.setattr(h, "github", lost)
+        h.run("cf apply confirm " + token, "infrastructure_error" if cause == "unread" else "failed")
+    row = change_row()
+    assert row["confirmation"] == {"unread": "unverified", "waiting": "pending"}.get(cause, "refused")
+    assert "ended_status" not in row and "not_started" not in row and "private" not in str(row)
+
+
+def test_every_reported_end_is_a_settled_error():
+    assert set(ENDED) < SETTLED_ERRORS
+
+
 def test_rejected_dispatch_is_not_unresolved(host):
     host.ack = {"status": "error", "errors": ["private"]}
     host.run("cf plan " + FOLDER, "infrastructure_error")
@@ -247,3 +338,9 @@ def test_partial_report(host, monkeypatch):
     assert good["folder_status"] == "succeeded" and good["stack_status"] == "CREATE_COMPLETE"
     assert failed["folder_status"] == "failed"
     assert "sensitive-output" not in str(good) and "private" not in str(failed)
+
+
+def test_console_and_comments_share_one_wording():
+    """console.test.cjs checks the same file against the browser code."""
+    for case in json.loads(Path(__file__).with_name("plan_outlines.json").read_text()):
+        assert outline(case["plan"]).replace("`", "") == case["outline"]

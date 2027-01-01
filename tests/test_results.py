@@ -124,9 +124,8 @@ def test_preview_leads_with_risk_and_lists_every_change(host, monkeypatch):
 
 def test_progress_comment_points_to_the_result(host):
     run = host.run("cf plan " + FOLDER)
-    assert "accepted" in host.comments[0]
     assert host.edits == {
-        1: f"openci-cf plan ended · run `{run['run_id']}`. See the result comment for this run."
+        1: f"Preview ended · run `{run['run_id']}`. See the result comment for this run."
     }
     assert run["status"] == "succeeded" and run["progress_comment_id"] == 1
 
@@ -482,14 +481,17 @@ def test_blocked_apply_is_not_suggested(host):
     host.settings["enable_apply"] = False
     host.run("cf plan " + FOLDER)
     text = host.comments[-1]
-    assert "for review only" in text and "Mutations disabled" in text and "`cf apply" not in text
+    assert "for review only" in text and "`cf apply" not in text and "**Next:**" not in text
+    # The reason comes before the changes, so nobody reviews them expecting to apply.
+    assert text.index("Applies and destroys are turned off") < text.index("```diff")
 
 
 def test_blocked_folder_leaves_the_other_suggestion():
     blocked = dict(previewed("a", removals(1)), change_blocked="Target blocks apply for `a`")
     text = finished("plan", blocked, previewed("b", removals(1)))()
     assert "`cf apply b`" in text and "`cf apply a`" not in text
-    assert "Target blocks apply for `a`." in text
+    assert "**For review only: `a`.** Apply is blocked." in text
+    assert "registration does not allow apply for `a`." in text
     unchanged = dict(previewed("a", [], no_change=True), change_blocked="Mutations disabled")
     assert "**Next:**" not in finished("plan", unchanged)()
 
@@ -499,9 +501,9 @@ def test_pipeline_step_needs_every_later_gate():
     good = previewed("a", removals(1))
     bad = dict(previewed("x", removals(1)), change_blocked=reason)
     text = finished("plan", good, bad, pipeline="demo")()
-    assert "`cf apply" not in text and "for review only" in text and reason in text
+    assert "`cf apply" not in text and "for review only" in text and "`x`." in text
     text = finished("plan", bad, good, pipeline="demo")()
-    assert "Every step up to 1 is blocked" in text and "Step 2 can only continue" in text
+    assert "**Steps 1 to 1 are for review only.**" in text and "Step 2 can only continue" in text
     assert "step 1`" in finished("plan", good, good, pipeline="demo")()
 
 
@@ -583,7 +585,7 @@ def test_busy_target_says_wait_then_recover(host):
     h.run("cf plan " + FOLDER, "failed")
     text = h.comments[-1]
     assert text.startswith(f"### ⏸️ Preview skipped for `{FOLDER}`. Target busy")
-    assert "Nothing was queued" in text and owner in text and "Wait for that run" in text
+    assert "Nothing was queued" in text and owner in text and "wait for that run" in text
     assert "Do not resubmit" not in text
     h.run_id = owner
     h.step("abort")
@@ -948,7 +950,10 @@ def test_config_error_in_one_changed_folder_keeps_the_other_result(auto, monkeyp
     )
     h.run(h.push(), "infrastructure_error")
     text = h.comments[-1]
-    assert "**`other`** failed. Job not dispatched." in text
+    assert (
+        "**`other`** `other/.openci_cf/config.yaml` is not valid YAML at line 1. Job not dispatched."
+        in text
+    )
     assert f"**`{FOLDER}`** 1 addition" in text and "private" not in text
 
 

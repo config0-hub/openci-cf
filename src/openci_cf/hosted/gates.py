@@ -4,10 +4,10 @@ import json
 import secrets
 import time
 
-from ..cloudformation import require
-from .github import digest
+from ..cloudformation import Failure, require
+from .github import COMMENT_LIMIT, digest
 from .registry import folder_key
-from .review import code, destructive, impact, outline, unmerged
+from .review import code, destructive, folded, impact, link, moment, named, outline, plain, unmerged
 
 PREVIEW = {"apply": "plan", "destroy": "plan_destroy"}
 GRACE = {"apply": 15, "destroy": 60}
@@ -85,43 +85,69 @@ def retained(item):
     return type(ttl) is int and ttl > time.time()
 
 
-def predecessors(db, run, source, configs, targets, index):
+def missing_step(db, settings, run, source, configs, targets, position):
+    """Say which step has to come first. Suggest its command only if the gates below would take it."""
+    names, pipeline = run["selection"], run["checkpoint"]["pipeline"]
+    text = f"No current checkpoint for `{names[position - 1]}`. Check prior results"
+    # That step needs its own gate and the gate of every later step.
+    for name in names[position - 1 :]:
+        request = {"action": PREVIEW[run["action"]], "folder": name}
+        closed = closed_gate(settings, request, configs[name])
+        if closed:
+            return f"{text}. Step {position} is blocked. {plain(closed)}"
+    step = f"complete `cf {run['action']} pipeline {pipeline} step {position}` first"
+    for name in names:
+        row = db.get(source["pk"], folder_key(name))
+        if targets[name].get("last_plan") != source["run_id"] or row["pin"] != configs[name]["pin"]:
+            # An attempt uses up the preview, and a newer one or a changed setting replaces it.
+            return f"{text}, then preview again with `{read_command(run)}`, review it and {step}"
+    return f"{text}, then review and {step}"
+
+
+def confirmed(db, run, name, target, prefix):
+    """Return the run that last changed this step's stack if it was confirmed after the same steps."""
+    previous_id = target.get("mutation_run_id")
+    previous = db.get("run#" + previous_id) if previous_id else None
+    credited = (
+        retained(previous)
+        and previous["status"] == "succeeded"
+        and "confirm" in previous
+        and previous["run_id"] == previous_id
+        and binding(previous) == binding(run)
+        and previous["checkpoint"] == {**run["checkpoint"], "step_index": len(prefix) + 1}
+        and previous["jobs"] == [name]
+        and previous["predecessors"] == prefix
+    )
+    return previous if credited else None
+
+
+def unaltered(db, run, name, target, cfg, previous):
+    """Tell whether the stack and its config are still what that confirmed run left."""
+    row = db.get(previous["pk"], folder_key(name))
+    return (
+        retained(row)
+        and row["status"] == "succeeded"
+        and row["pin"] == cfg["pin"]
+        and row["stack_id"] == target["arn"]
+        and row["identity"] == cfg["identity"]
+        and target.get("deleted") is (run["action"] == "destroy")
+        and not target.get("install_unconfirmed")
+        and "pending" not in target
+    )
+
+
+def predecessors(db, settings, run, source, configs, targets, index):
     """Rebuild credit from each target's latest mutation and its terminal confirmation."""
     prefix = []
     for position, name in enumerate(run["selection"][:index], 1):
         target = targets[name]
-        previous_id = target.get("mutation_run_id")
-        previous = db.get("run#" + previous_id) if previous_id else None
-        expected = {**run["checkpoint"], "step_index": position}
-        missing = (
-            f"No current checkpoint for `{name}`. Check prior results, then review and complete "
-            f"`cf {run['action']} pipeline {expected['pipeline']} step {position}` first"
-        )
-        require(
-            retained(previous)
-            and previous["status"] == "succeeded"
-            and "confirm" in previous
-            and previous["run_id"] == previous_id
-            and binding(previous) == binding(run)
-            and previous["checkpoint"] == expected
-            and previous["jobs"] == [name]
-            and previous["predecessors"] == prefix,
-            missing,
-        )
+        previous = confirmed(db, run, name, target, prefix)
+        if not previous:
+            raise Failure(missing_step(db, settings, run, source, configs, targets, position))
         require(previous["updated_at"] < source["created_at"], "Replan after current checkpoints")
-        row = db.get(previous["pk"], folder_key(name))
-        require(
-            retained(row)
-            and row["status"] == "succeeded"
-            and row["pin"] == configs[name]["pin"]
-            and row["stack_id"] == target["arn"]
-            and row["identity"] == configs[name]["identity"]
-            and target.get("deleted") is (run["action"] == "destroy")
-            and not target.get("install_unconfirmed")
-            and "pending" not in target,
-            missing,
-        )
-        prefix.append(previous_id)
+        if not unaltered(db, run, name, target, configs[name], previous):
+            raise Failure(missing_step(db, settings, run, source, configs, targets, position))
+        prefix.append(previous["run_id"])
     return prefix
 
 
@@ -156,7 +182,7 @@ def checked_plan(db, git, run, configs, targets):
             and source["checkpoint"]["pipeline_sha256"] == checkpoint["pipeline_sha256"],
             "Partial plan",
         )
-        run["predecessors"] = predecessors(db, run, source, configs, targets, index)
+        run["predecessors"] = predecessors(db, settings, run, source, configs, targets, index)
     pins = {}
     for name in names:
         target = targets[name]
@@ -175,7 +201,7 @@ def checked_plan(db, git, run, configs, targets):
             require(
                 settings["targets"][name].get(action) is True, f"Target blocks {action} for `{name}`"
             )
-        pins[name] = digest([row["pin"], row["operation"], row["plan"]])
+        pins[name] = evidence_digest(row)
         if name == folder:
             selected = row
     checked = dict(
@@ -188,13 +214,28 @@ def checked_plan(db, git, run, configs, targets):
     return checked, selected
 
 
-def closed_gate(settings, row):
+def evidence_digest(row):
+    return digest([row["pin"], row["operation"], row["plan"]])
+
+
+def approved_source(db, run, folder):
+    """Return the preview row that this run's used confirmation approved, or None if it does not match."""
+    source_id = run.get("source_run_id")
+    intent = db.get("intent#" + run["confirm"]) if source_id and "confirm" in run else None
+    if not intent or intent.get("consumer") != run["run_id"] or intent["source_run_id"] != source_id:
+        return None
+    row = db.get("run#" + source_id, folder_key(folder))
+    exact = row and "plan" in row and evidence_digest(row) == intent["pins"].get(folder)
+    return row if exact else None
+
+
+def closed_gate(settings, row, cfg=None):
     """Name a gate that would refuse this preview's change. Display only, checked_plan decides."""
     action = "destroy" if row["action"] == "plan_destroy" else "apply"
     folder = row["folder"]
     if settings.get("enable_apply") is not True:
         return "Mutations disabled"
-    if row.get("change_allowed") is False:
+    if (cfg[action] if cfg else row.get("change_allowed")) is False:
         return f"Folder `{folder}` blocks `{action}.allow`"
     if settings["targets"].get(folder, {}).get(action) is not True:
         return f"Target blocks {action} for `{folder}`"
@@ -223,7 +264,6 @@ def unmerged_apply(git, run, target):
 
 def issue(db, git, run, checked, target, source):
     plan = source["plan"]
-    folder = checked["folders"][0]
     # Another PR can apply between the preview and this prompt. Look again before the token's clock starts.
     advisory = unmerged_apply(git, run, target)
     token = secrets.token_hex(4)
@@ -245,35 +285,69 @@ def issue(db, git, run, checked, target, source):
     if advisory:
         run.update(unmerged=advisory)
     db.put(run)
+    preview = db.get("run#" + checked["source_run_id"])
+    run["change_comment_id"] = posted_id(
+        git.comment(intent["pr_number"], prompt(run, intent, plan, source, advisory, preview))
+    )
+
+
+def posted_id(posted):
+    """Return the comment ID from GitHub's answer, or None if the answer does not hold one."""
+    number = posted.get("id") if isinstance(posted, dict) else None
+    return number if type(number) is int else None
+
+
+def record(intent):
+    """The machine-readable confirmation. Its fields are a contract, see docs/HOSTED.md."""
     block = {
         "intent_id": intent["intent_id"],
-        "confirm_token": token,
+        "confirm_token": intent["token"],
         "expires_at": intent["expires_at"],
         "pipeline": intent.get("pipeline"),
         "step": intent.get("step_index"),
     }
-    action = intent["action"]
+    return f"```json\n{json.dumps(block)}\n```"
+
+
+def prompt(run, intent, plan, source, advisory, preview):
+    """Ask for one confirmation. Everything but the list of names is always shown."""
+    action, folder = intent["action"], intent["folders"][0]
     place = (
         f" · Pipeline {code(intent['pipeline'])} step {intent['step_index']} of {intent['step_count']}"
         if intent.get("pipeline")
         else ""
     )
-    parts = [
+    opening = [
         f"### {'⚠️ ' if destructive(plan) else ''}Confirm {action} of `{folder}`: {outline(plan)}",
-        f"Account `{source['account']}` · Region `{source['region']}` · Stack `{source['stack_id']}`{place}",
+        f"Account `{source['account']}` · Region `{source['region']}` · Stack {code(source['name'])}{place}",
         impact(plan),
+    ]
+    shown = preview.get("result_comment_id")
+    facts = [
+        f"- Full commit `{intent['commit_hash']}`",
+        f"- Stack {code(source['stack_id'])}",
+        f"- Change set {code(source['change_set_id'])}" if "change_set_id" in source else "",
+        f"- Preview run `{intent['source_run_id']}`",
+        f"- Request run `{run['run_id']}`",
+    ]
+    closing = [
         unmerged(run["repo_name"], [(folder, plan, advisory)] if advisory else [], action),
         (
-            f"From plan `{checked['source_run_id']}` at `{intent['commit_hash']}`. "
-            f"Requested by {code(run['actor'])}."
-        ),
-        (
-            f"**Next:** confirm within ten minutes with `cf {action} confirm {token}`. "
+            f"**To {action}, post this comment** before {moment(intent['expires_at'])}. "
             f"The change starts at least {GRACE[action]} seconds later."
         ),
-        f"```json\n{json.dumps(block)}\n```",
+        f"```text\ncf {action} confirm {intent['token']}\n```",
+        f"Requested by {code(run['actor'])} · Commit `{intent['commit_hash'][:7]}`"
+        + (
+            f" · [Full preview]({link(run['repo_name'], intent['pr_number'], shown)})"
+            if type(shown) is int
+            else ""
+        ),
+        folded("Confirmation details", "\n".join(filter(None, facts)) + "\n\n" + record(intent)),
     ]
-    git.comment(intent["pr_number"], "\n\n".join(part for part in parts if part))
+    required = sum(len(part) + 2 for part in [*opening, *closing])
+    parts = [*opening, named(plan, COMMENT_LIMIT - required - 100), *closing]
+    return "\n\n".join(part for part in parts if part)
 
 
 def authorize(db, run, intent, checked, target, consume):
