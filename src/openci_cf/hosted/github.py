@@ -14,9 +14,10 @@ from .. import config
 from ..cloudformation import Failure, require
 
 COMMENT_LIMIT = 60000
-# GitHub lists at most 3000 files of a pull request, 100 on a page.
-FILE_LIMIT, FILE_PAGE = 3000, 100
-# Half of the controller's Lambda timeout, so a slow list still leaves time for the reply.
+FILE_LIMIT = 3000
+# GitHub compares two commits with at most 300 files and does not say when it left some out.
+COMPARE_LIMIT = 300
+# Half of the controller's Lambda timeout, so slow answers still leave time for the reply.
 FILE_SECONDS = 240
 READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
 
@@ -77,7 +78,7 @@ def command(body):
 
 
 def unmoved(first, later, sha):
-    """A file list describes one commit only if the pull request stays the same around it."""
+    """The compared commits are the pull request's only if it stays the same around the reads."""
     require(later["head"]["sha"] == sha, "Head moved")
 
     def place(pull):
@@ -123,7 +124,7 @@ class GitHub:
             )
             response = conn.getresponse()
             require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
-            # A page of changed files includes their patches. Lists beyond this size fail to parse.
+            # A comparison includes patches, and a tree names every file. Larger answers fail to parse.
             return json.loads(response.read(2**25))
         finally:
             conn.close()
@@ -191,44 +192,55 @@ class GitHub:
                 self.states[pr] = "unknown"
         return self.states[pr]
 
-    def files(self, pr, expected, deadline):
-        """Read every page once. Never treat a partial or repeating list as the whole change."""
-        found = []
-        for page in range(1, FILE_LIMIT // FILE_PAGE + 1):
-            require(time.monotonic() < deadline, "Changed files took too long to read")
-            batch = self.request(f"pulls/{pr}/files?per_page={FILE_PAGE}&page={page}")
-            for item in batch:
-                previous = item["previous_filename"] if item["status"] == "renamed" else None
-                found.append((item["filename"], item["status"], previous))
-            if len(batch) < FILE_PAGE:
-                break
-        distinct = {name for name, _, _ in found}
-        require(len(found) == len(distinct) == expected, "Incomplete list of changed files")
-        return found
+    def compared(self, base, sha, expected, read):
+        """Return the files present at the head and the files gone, between two fixed commits.
+
+        The pull request's own file list follows its current head, so its pages can describe
+        different commits. Commit SHAs in the request leave nothing to move.
+        """
+        comparison = read(f"compare/{base}...{sha}?per_page=1")
+        if expected < COMPARE_LIMIT:
+            files = comparison["files"]
+            require(
+                len(files) == len({item["filename"] for item in files}) == expected,
+                "Incomplete list of changed files",
+            )
+            names = {item["filename"] for item in files if item["status"] != "removed"}
+            removed = {item["filename"] for item in files if item["status"] == "removed"}
+            removed |= {item["previous_filename"] for item in files if item["status"] == "renamed"}
+            return names, removed
+        # Compare from the merge base, or later changes on the base branch would count as well.
+        ancestor = comparison["merge_base_commit"]["sha"]
+        require(re.fullmatch("[0-9a-f]{40}", ancestor), "Invalid commit")
+        before, after = self.tree(ancestor, read), self.tree(sha, read)
+        # A rename shows as one file gone and one file added, which selects the same folders.
+        return {name for name in after if after[name] != before.get(name)}, before.keys() - after.keys()
+
+    def tree(self, sha, read):
+        """Map the files that can select a folder or a pipeline to their mode and content SHA."""
+        listing = read(f"git/trees/{sha}?recursive=1")
+        require(listing["truncated"] is False, "Incomplete list of changed files")
+        return {
+            item["path"]: (item["mode"], item["sha"])
+            for item in listing["tree"]
+            if item["type"] != "tree" and ".openci_cf/" in item["path"]
+        }
 
     def changed_folders(self, pr, actor, sha):
-        """Match the PR's files to registered folders. The hosted parser reads only .openci_cf/.
-
-        GitHub does not say which commit a page describes. Read the list twice, with the pull
-        request checked before, between and after. A push that is undone in between shows as a
-        difference between the two lists.
-        """
+        """Match the PR's files to registered folders. The hosted parser reads only .openci_cf/."""
         deadline = time.monotonic() + FILE_SECONDS
-        pull = self.pull(pr, actor)
+
+        def timely(answer):
+            require(time.monotonic() < deadline, "Changed files took too long to read")
+            return answer
+
+        pull = timely(self.pull(pr, actor))
         unmoved(pull, pull, sha)
-        require(re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"]), "Invalid commit")
-        expected = pull["changed_files"]
+        base, expected = pull["base"]["sha"], pull["changed_files"]
+        require(re.fullmatch("[0-9a-f]{40}", base), "Invalid commit")
         require(type(expected) is int and expected <= FILE_LIMIT, "Incomplete list of changed files")
-        files = self.files(pr, expected, deadline)
-        unmoved(pull, self.request(f"pulls/{pr}"), sha)
-        require(
-            self.files(pr, expected, deadline) == files,
-            "Pull request changed while its files were read",
-        )
-        unmoved(pull, self.pull(pr, actor), sha)
-        names = {name for name, status, _ in files if status != "removed"}
-        removed = {name for name, status, _ in files if status == "removed"}
-        removed |= {previous for _, status, previous in files if status == "renamed"}
+        names, removed = self.compared(base, sha, expected, lambda suffix: timely(self.request(suffix)))
+        unmoved(pull, timely(self.pull(pr, actor)), sha)
         changed = names | removed
         affected = [
             name

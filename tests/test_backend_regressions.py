@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 from botocore.exceptions import ClientError
 from conftest import ACCOUNT, ARN, REGION
-from test_hosted import FOLDER, SHA
+from test_hosted import ANCESTOR, FOLDER, SHA
 
+from openci_cf.cloudformation import Failure
 from openci_cf.hosted import github, ingress, review, workflow
 from openci_cf.hosted.registry import Registry, folder_key
 
@@ -132,135 +133,235 @@ def file(name, status="modified", **extra):
     return {"filename": name, "status": status, **extra}
 
 
-def two_pages(h):
-    """The second registered folder is the only file on the second page."""
+def changes(h, number):
+    """Change a number of files. The second registered folder comes last."""
     other(h)
-    h.files += [file(f"lib/{n:04d}") for n in range(99)]
+    h.files += [file(f"lib/{n:04d}") for n in range(number - 2)]
     h.files.append(file("other/.openci_cf/template.yaml"))
 
 
 def on_read(h, monkeypatch, react):
-    """Call react with the number of each file request, its page and its answer."""
+    """Call react with each path read from GitHub and its answer."""
     call, reads = h.github, []
 
-    def watched(path, *args):
-        result = call(path, *args)
-        if path.startswith("pulls/7/files?"):
-            reads.append(int(path.split("page=")[-1]))
-            result = react(len(reads), reads[-1], result)
+    def watched(path, body=None, *method):
+        result = call(path, body, *method)
+        if body is None:
+            reads.append(path)
+            result = react(path, result)
         return result
 
     monkeypatch.setattr(h, "github", watched)
     return reads
 
 
+def pinned(reads):
+    """Name the reads of changed files. Every one must address a full commit SHA."""
+    assert not any("/files" in path for path in reads)
+    return [path.split("/")[0] for path in reads if path.startswith(("compare/", "git/"))]
+
+
 def assert_no_preview(h, run):
+    """Nothing ran or stayed locked, and nothing can be applied."""
     assert "jobs" not in run and not h.requests and "review_published" not in run
-    assert "owner" not in (h.db.get("stack#" + h.target["identity"]) or {})
+    for target in h.settings["targets"].values():
+        assert "owner" not in (h.db.get("stack#" + target["identity"]) or {})
     h.run("cf apply " + FOLDER, "failed")
     assert "Missing plan" in h.comments[-1] and h.stack.called is None
 
 
-def test_complete_pages_reach_the_confirmation_prompt(auto, monkeypatch):
-    h = auto
-    two_pages(h)
-    reads = on_read(h, monkeypatch, lambda number, page, result: result)
-    run = h.run(pushed(h, FIRST))
-    assert run["jobs"] == [FOLDER, "other"] and run["review_published"] is True
-    assert reads == [1, 2, 1, 2]
+def assert_confirmable(h, run):
+    assert run["review_published"] is True
     for folder in run["jobs"]:
         h.run("cf apply " + folder)
         assert h.token()
 
 
-@pytest.mark.parametrize("second", [[file("lib/0098")], []])
-def test_repeated_or_missing_file_starts_nothing(auto, monkeypatch, second):
+@pytest.mark.parametrize("number", [2, 101, 299, 300, 301, 3000])
+def test_all_changed_folders_reach_the_confirmation_prompt(auto, monkeypatch, number):
     h = auto
-    two_pages(h)
-    on_read(h, monkeypatch, lambda number, page, result: second if page == 2 else result)
-    run = h.run(pushed(h, FIRST), "failed")
-    assert run["reason"] == "Incomplete list of changed files"
-    assert "Comment `cf plan FOLDER,FOLDER`" in h.comments[-1]
-    assert_no_preview(h, run)
+    changes(h, number)
+    reads = on_read(h, monkeypatch, lambda path, result: result)
+    run = h.run(pushed(h, FIRST))
+    assert run["jobs"] == [FOLDER, "other"]
+    assert pinned(reads) == ["compare"] + ["git"] * (2 if number >= 300 else 0)
+    assert_confirmable(h, run)
 
 
-@pytest.mark.parametrize("pages", [1, 2])
-@pytest.mark.parametrize("first_pass", [True, False])
-def test_push_undone_between_checks_starts_nothing(auto, monkeypatch, pages, first_pass):
-    """The head is the same at every check, and the other commit's list has the same length."""
+@pytest.mark.parametrize("number", [2, 101, 301])
+def test_push_undone_between_checks_cannot_hide_a_folder(auto, monkeypatch, number):
+    """Whenever the pull request lists its files, it shows another commit with as many files."""
     h = auto
-    if pages == 2:
-        two_pages(h)
-    else:
-        other(h)
-        h.files.append(file("other/.openci_cf/template.yaml"))
-    moved = pages if first_pass else 2 * pages
-    on_read(
-        h,
-        monkeypatch,
-        lambda number, page, result: [*result[:-1], file("zz/readme")] if number == moved else result,
-    )
-    run = h.run(pushed(h, FIRST), "failed")
-    assert run["reason"] == "Pull request changed while its files were read"
-    assert "Comment `cf plan FOLDER,FOLDER`" in h.comments[-1]
-    assert_no_preview(h, run)
+    changes(h, number)
+    call = h.github
+
+    def moving(path, *args):
+        if path.startswith("pulls/7/files"):
+            page = int(path.split("&page=")[1])
+            return [*h.files[:-1], file("zz/readme")][(page - 1) * 100 : page * 100]
+        return call(path, *args)
+
+    monkeypatch.setattr(h, "github", moving)
+    run = h.run(pushed(h, FIRST))
+    assert run["jobs"] == [FOLDER, "other"]
+    assert_confirmable(h, run)
 
 
-@pytest.mark.parametrize("last_read", [1, 2])
+@pytest.mark.parametrize("files", [lambda f: f[:-1], lambda f: [*f[:-1], f[0]]])
+def test_repeated_or_missing_file_starts_nothing(auto, monkeypatch, files):
+    h = auto
+    changes(h, 101)
+    with monkeypatch.context() as patch:
+        on_read(
+            h,
+            patch,
+            lambda path, result: (
+                dict(result, files=files(result["files"])) if path.startswith("compare/") else result
+            ),
+        )
+        run = h.run(pushed(h, FIRST), "failed")
+        assert run["reason"] == "Incomplete list of changed files"
+        assert "Comment `cf plan FOLDER,FOLDER`" in h.comments[-1]
+        assert_no_preview(h, run)
+    assert_confirmable(h, h.run(pushed(h, NEXT)))
+
+
+@pytest.mark.parametrize("commit", [ANCESTOR, SHA])
+@pytest.mark.parametrize("fault", ["truncated", "unavailable"])
+def test_unreadable_tree_starts_nothing(auto, monkeypatch, commit, fault):
+    h = auto
+    changes(h, 301)
+
+    def broken(path, result):
+        if not path.startswith("git/trees/" + commit):
+            return result
+        if fault == "unavailable":
+            raise Failure("GitHub request failed")
+        # The last folder is missing, and GitHub says so.
+        return {"truncated": True, "tree": result["tree"][:-1]}
+
+    with monkeypatch.context() as patch:
+        on_read(h, patch, broken)
+        run = h.run(pushed(h, FIRST), "failed")
+        assert run["reason"] == (
+            "Incomplete list of changed files" if fault == "truncated" else "GitHub request failed"
+        )
+        assert_no_preview(h, run)
+    assert_confirmable(h, h.run(pushed(h, NEXT)))
+
+
+@pytest.mark.parametrize("number", [3, 400])
+@pytest.mark.parametrize(
+    "change,previewed,unpreviewed",
+    [
+        (file("other/.openci_cf/template.yaml", "added"), ["other"], []),
+        (file("other/.openci_cf/template.yaml", "removed"), ["other"], []),
+        (file("other/.openci_cf/config.yaml", "removed"), [], ["other"]),
+        (
+            file("x.yaml", "renamed", previous_filename="other/.openci_cf/template.yaml"),
+            ["other"],
+            [],
+        ),
+        (
+            file("x.yaml", "renamed", previous_filename="other/.openci_cf/config.yaml"),
+            [],
+            ["other"],
+        ),
+        (file("other/app.py"), [], []),
+        (file("another/.openci_cf/template.yaml"), [], []),
+    ],
+)
+def test_small_and_large_changes_select_the_same_folders(auto, number, change, previewed, unpreviewed):
+    h = auto
+    changes(h, number)
+    h.files[-1] = change
+    run = h.run(pushed(h, FIRST))
+    assert run["jobs"] == [FOLDER, *previewed] and run["unpreviewed"] == unpreviewed
+
+
+def test_large_change_counts_a_changed_file_mode(auto, monkeypatch):
+    h = auto
+    changes(h, 301)
+    name = h.files.pop()["filename"]
+    h.files.append(file("lib/last"))
+
+    def mode(path, result):
+        if path.startswith("git/"):
+            bits = "100755" if SHA in path else "100644"
+            entry = {"path": name, "type": "blob", "mode": bits, "sha": "5" * 40}
+            result["tree"].append(entry)
+        return result
+
+    on_read(h, monkeypatch, mode)
+    assert h.run(pushed(h, FIRST))["jobs"] == [FOLDER, "other"]
+
+
+@pytest.mark.parametrize("number", [2, 301])
 @pytest.mark.parametrize(
     "change,reason",
     [
         ("base", "Pull request changed while its files were read"),
         ("count", "Pull request changed while its files were read"),
         ("head", "Head moved"),
-        ("branch", None),
+        ("branch", "Untrusted PR"),
     ],
 )
-def test_pull_request_moving_during_the_reads_starts_nothing(
-    auto, monkeypatch, change, reason, last_read
-):
+def test_pull_request_moving_during_the_reads_starts_nothing(auto, monkeypatch, change, reason, number):
     h = auto
+    changes(h, number)
     pull = h.github("pulls/7")
     later = {
         "base": {"base": dict(pull["base"], sha="e" * 40)},
-        "count": {"changed_files": 2},
+        "count": {"changed_files": number + 1},
         "head": {"head": dict(pull["head"], sha=NEXT)},
         "branch": {"base": dict(pull["base"], ref="release")},
     }[change]
 
-    def move(number, page, result):
-        if number == last_read:
+    def move(path, result):
+        if path.startswith("compare/"):
             h.pulls["pulls/7"] = {**pull, **later}
         return result
 
     on_read(h, monkeypatch, move)
     run = h.run(pushed(h, FIRST), "failed")
-    assert reason is None or run["reason"] == reason
+    assert run["reason"] == reason
     h.pulls.clear()
     assert_no_preview(h, run)
 
 
-def test_slow_file_list_stops_before_the_controller_times_out(auto, monkeypatch):
+@pytest.mark.parametrize("number,slow", [(101, "compare/"), (301, "git/trees/" + SHA), (101, "pulls/7")])
+@pytest.mark.parametrize("seconds", [239, 240, 240.6])
+def test_four_minutes_include_the_last_answer(auto, monkeypatch, number, slow, seconds):
     h = auto
-    two_pages(h)
-    seconds = iter(range(0, 10000, 100))
-    monkeypatch.setattr(github, "time", SimpleNamespace(monotonic=lambda: next(seconds)))
-    reads = on_read(h, monkeypatch, lambda number, page, result: result)
-    run = h.run(pushed(h, FIRST), "failed")
-    assert reads == [1, 2] and run["reason"] == "Changed files took too long to read"
-    assert_no_preview(h, run)
+    changes(h, number)
+    now, started = [0], []
 
+    def wait(path, result):
+        if path.startswith("compare/"):
+            started.append(path)
+        if started and path.startswith(slow) and not now[0]:
+            now[0] = seconds
+        return result
 
-@pytest.mark.parametrize("number", [3000, 3001])
-def test_file_limit(auto, monkeypatch, number):
-    h = auto
-    h.files += [file(f"lib/{n:04d}") for n in range(number - 1)]
-    reads = on_read(h, monkeypatch, lambda number, page, result: result)
-    if number == 3000:
-        assert h.run(pushed(h, FIRST))["jobs"] == [FOLDER] and reads == [*range(1, 31)] * 2
+    monkeypatch.setattr(github, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    on_read(h, monkeypatch, wait)
+    run = h.run(pushed(h, FIRST), "succeeded" if seconds < 240 else "failed")
+    assert now == [seconds]
+    if seconds < 240:
+        assert run["jobs"] == [FOLDER, "other"]
     else:
-        run = h.run(pushed(h, FIRST), "failed")
-        assert run["reason"] == "Incomplete list of changed files" and not reads
+        assert run["reason"] == "Changed files took too long to read"
+        assert "Comment `cf plan FOLDER,FOLDER`" in h.comments[-1]
+        assert_no_preview(h, run)
+
+
+def test_more_than_3000_files_are_refused_unread(auto, monkeypatch):
+    h = auto
+    changes(h, 3001)
+    reads = on_read(h, monkeypatch, lambda path, result: result)
+    run = h.run(pushed(h, FIRST), "failed")
+    assert run["reason"] == "Incomplete list of changed files" and not pinned(reads)
+    assert_no_preview(h, run)
 
 
 def test_renamed_config_that_is_added_again_is_previewed(auto):

@@ -277,12 +277,14 @@ still has to approve, request a change and confirm it.
   change elsewhere cannot alter the template. The whole pull request is compared, not
   only the last push. A folder whose `config.yaml` is removed is named and not previewed.
   Its stack stays as it is.
-* **A complete file list.** The service reads the list of changed files twice and checks the
-  pull request before, between and after. The head, the base branch and its commit, and the
-  file count must stay the same. Both lists must match, have that many files and name each
-  file once. Otherwise nothing is previewed and nothing can be applied from that run. The
-  reply says why. Post `cf plan` for the folders. After a push that moved the head, wait
-  for the new commit's preview.
+* **A complete file list.** The service compares two fixed commits, the pull request's base
+  and head, so a push during the reads cannot mix two versions. Below 300 changed files,
+  the comparison must name each file once and match the pull request's file count. GitHub
+  compares at most 300 files, so from 300 the service compares the full Git trees of the
+  head and the merge base. The head, the base branch and its commit, and the file count
+  must be the same before and after. Otherwise nothing is previewed and nothing can be
+  applied from that run. The reply says why. Post `cf plan` for the folders. After a push
+  that moved the head, wait for the new commit's preview.
 * **Nothing to preview.** One comment says so and the run ends without reading a stack.
   If a pipeline file changed, the comment gives its command. An automatic preview
   covers folders. Request `cf plan pipeline NAME` before confirming pipeline steps.
@@ -297,9 +299,12 @@ still has to approve, request a change and confirm it.
   plan never carries over to a new head.
 * **Repeated deliveries.** The same signed event returns the original run. An event older
   than ten minutes is refused, so a late redelivery needs a manual `cf plan`.
-* **Large changes.** More than 20 folders, more than 3000 changed files, or a file list that
-  takes over four minutes to read fails without a preview. Post `cf plan` for up to
-  20 folders at a time.
+* **Large changes.** More than 20 folders or more than 3000 changed files fail without a
+  preview. So do reads of the changed files that have not finished within four minutes,
+  including the last check of the pull request. From 300 changed files, a repository too
+  large for GitHub to list in
+  [one tree](https://docs.github.com/en/rest/git/trees#get-a-tree) fails as well. GitHub
+  lists up to 100,000 entries or 7 MB. Post `cf plan` for up to 20 folders at a time.
 
 An ignored event gets HTTP 200 with `{"ignored":true,"reason":"…"}` and no comment. Look
 at the webhook's recent deliveries in GitHub. The reasons are `pull_request_action`,

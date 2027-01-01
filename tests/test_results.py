@@ -860,7 +860,7 @@ def test_nothing_to_preview_is_one_clear_skip(auto, files, words):
     h.run("cf apply " + FOLDER, "failed")
 
 
-def test_every_page_of_files_counts(auto):
+def test_last_of_many_files_counts(auto):
     h = auto
     other(h)
     h.files = [{"filename": f"docs/{n}", "status": "added"} for n in range(100)]
