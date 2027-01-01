@@ -1018,6 +1018,177 @@ def test_holder_that_finishes_first_keeps_its_green_check(host, monkeypatch):
     assert overtaken and [item[2] for item in h.statuses] == ["success"]
 
 
+def two_holders(h, *commands):
+    """Let a run of its own hold each of two folders. Return the folders in lock order and the runs."""
+    other(h)
+    existing(h, h.stack, h.second)
+    names = sorted([FOLDER, "other"], key=lambda name: h.settings["targets"][name]["identity"])
+    return names, [polled(h, name, command) for name, command in zip(names, commands, strict=True)]
+
+
+def last_checks(h, sha=SHA):
+    """Return the state that GitHub shows at the end for each check of a commit."""
+    return {name.removeprefix("openci-cf/"): state for at, name, state, _ in h.statuses if at == sha}
+
+
+def while_skipping(h, monkeypatch, command, moment, act):
+    """Skip a preview. Act before its checks, while GitHub receives the first one, or after it ended."""
+    h.run_id = pending = h.accept(h.hook(command))["run_id"]
+    publish, done = workflow.publish_checks, []
+
+    def once():
+        if not done:
+            done.append(True)
+            act()
+            h.run_id = pending
+
+    def late(db, git, run, rows):
+        if moment == "before" and run["run_id"] == pending:
+            once()
+        publish(db, git, run, rows)
+
+    monkeypatch.setattr(workflow, "publish_checks", late)
+    if moment == "during":
+        call = h.github
+
+        def interrupted(path, body=None, *verb):
+            if path.startswith("statuses/") and h.run_id == pending:
+                once()
+            return call(path, body, *verb)
+
+        monkeypatch.setattr(h, "github", interrupted)
+    h.step("prepare")
+    if moment == "after":
+        once()
+    assert done
+    return h.db.get("run#" + pending)
+
+
+def end(h, run_id, phase="finish"):
+    h.run_id = run_id
+    h.step(phase)
+
+
+@pytest.mark.parametrize("early", [0, 1, 2])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_each_holder_keeps_its_own_check(host, monkeypatch, order, early):
+    """The skipped preview names one busy folder. The holder of the other one reports as well."""
+    h = host
+    names, runs = two_holders(h, "cf plan ", "cf plan ")
+    ordered = [runs[n] for n in order]
+
+    def act():
+        for run_id in ordered[:early]:
+            end(h, run_id)
+
+    run = while_skipping(h, monkeypatch, "cf plan " + ",".join(names), "before", act)
+    for run_id in ordered[early:]:
+        end(h, run_id)
+    assert run["target_holders"] == dict(zip(names, runs, strict=True))
+    assert [item[2] for item in h.statuses] == ["success"] * 2
+    text = shown(h, run["result_comment_id"])
+    assert "ran later" in text and "checks_missing" not in run
+
+
+@pytest.mark.parametrize("moment", ["before", "during", "after"])
+@pytest.mark.parametrize("first", ["cf drift ", "cf plan --destroy "])
+def test_folder_without_a_matching_holder_stays_red(host, monkeypatch, moment, first):
+    h = host
+    names, runs = two_holders(h, first, "cf plan ")
+    h.statuses.append((SHA, "openci-cf/plan/" + names[0], "success", "an older preview"))
+    command = "cf plan " + ",".join(names)
+    while_skipping(h, monkeypatch, command, moment, lambda: end(h, runs[1]))
+    found = last_checks(h)
+    assert found["plan/" + names[0]] == "error" and found["plan/" + names[1]] == "success"
+    sent = [item[2] for item in h.statuses if item[1] == "openci-cf/plan/" + names[1]]
+    assert sent == ["success"]
+
+
+@pytest.mark.parametrize("second", ["drift", "destroy preview", "other commit", "other pull request"])
+def test_second_holder_that_reports_something_else_is_not_trusted(host, monkeypatch, second):
+    h = host
+    command = {"drift": "cf drift ", "destroy preview": "cf plan --destroy "}.get(second, "cf plan ")
+    names, runs = two_holders(h, "cf plan ", command)
+    row = h.db.get("run#" + runs[1])
+    if second == "other commit":
+        h.db.put(dict(row, commit_hash=NEXT))
+    if second == "other pull request":
+        h.db.put(dict(row, notification_target=dict(row["notification_target"], pr_number=8)))
+    h.statuses.append((SHA, "openci-cf/plan/" + names[1], "success", "an older preview"))
+    h.run("cf plan " + ",".join(names), "failed")
+    assert last_checks(h) == {"plan/" + names[1]: "error"}
+
+
+@pytest.mark.parametrize("when", ["before the skip", "during the skip"])
+@pytest.mark.parametrize("held", [0, 1])
+def test_stopped_holder_of_one_folder_leaves_no_green_check(host, monkeypatch, when, held):
+    """Its job may still run. The other holder's folder is not affected."""
+    h = host
+    names, _ = two_holders(h, "cf plan ", "cf plan ")
+    for name in names:
+        h.run_id = h.db.get("stack#" + h.settings["targets"][name]["identity"])["owner"]
+        h.step("finish")
+    runs = []
+    for name in names:
+        h.run_id = h.accept(h.hook("cf plan " + name))["run_id"]
+        h.step("prepare")
+        h.step("submit", folder=name)
+        runs.append(h.run_id)
+    assert set(last_checks(h).values()) == {"success"}
+    h.statuses.clear()
+    command = "cf plan " + ",".join(names)
+    if when == "before the skip":
+        end(h, runs[held], "finalize")
+        h.run(command, "failed")
+    else:
+        while_skipping(h, monkeypatch, command, "before", lambda: end(h, runs[held], "finalize"))
+    assert last_checks(h) == {"plan/" + names[held]: "error"}
+
+
+def test_later_unresolved_preview_ends_the_trust_in_the_holder(host, monkeypatch):
+    """The holder's check is green, but a later preview of the folder was stopped and reported nothing."""
+    h = host
+    names, runs = two_holders(h, "cf drift ", "cf plan ")
+
+    def act():
+        end(h, runs[1])
+        h.run_id = h.accept(h.hook("cf plan " + names[1]))["run_id"]
+        h.step("prepare")
+        h.step("submit", folder=names[1])
+        h.step("finalize")
+
+    while_skipping(h, monkeypatch, "cf plan " + ",".join(names), "before", act)
+    assert set(last_checks(h).values()) == {"error"}
+
+
+def test_folder_that_the_holder_already_freed_keeps_its_green_check(host, monkeypatch):
+    """The holder lets go of its folders one by one, so a new request can take the first of them."""
+    h = host
+    other(h)
+    existing(h, h.stack, h.second)
+    names = sorted([FOLDER, "other"], key=lambda name: h.settings["targets"][name]["identity"])
+    put, skips = registry.Registry.put, []
+
+    def freeing(db, row, **kwargs):
+        put(db, row, **kwargs)
+        if row["pk"].startswith("stack#") and "owner" not in row and not skips:
+            owner = h.run_id
+            skips.append(None)
+            skips[0] = h.run("cf plan " + ",".join(names), "failed")
+            h.run_id = owner
+
+    command = "cf plan " + ",".join(names)
+    h.run_id = h.accept(h.hook(command))["run_id"]
+    for folder in h.step("prepare")["folders"]:
+        h.step("submit", folder=folder)
+        h.engine(h.requests[-1])
+        h.step("poll", folder=folder)
+    monkeypatch.setattr(registry.Registry, "put", freeing)
+    h.step("finish")
+    assert len(skips[0]["target_holders"]) == 1
+    assert [item[2] for item in h.statuses] == ["success"] * 2
+
+
 def during(h, monkeypatch, state, act):
     """Act once while GitHub receives the first check of this state from the current run."""
     call, done = h.github, []
@@ -1618,6 +1789,119 @@ def test_late_result_of_an_older_commit_does_not_answer_for_a_newer_one(host, mo
     assert "Target busy" in shown(h, h.db.get("run#" + pending)["result_comment_id"])
 
 
+DAY = 86400
+
+
+def collected(h, key):
+    """Delete a row the way DynamoDB does, which is at any time after its deadline."""
+    row = h.db.get(key)
+    if row and row["expire_ttl"] <= registry.time.time():
+        h.db.table.delete_item(Key={"pk": key, "sk": "meta"})
+        return True
+    return False
+
+
+@pytest.mark.parametrize("wait", [3, 89])
+@pytest.mark.parametrize("age", [0, 1, 89, 92])
+def test_notice_lasts_as_long_as_its_own_run(host, age, wait):
+    """Earlier previews created the shared row. Their age says nothing about a new notice."""
+    h = host
+    existing(h)
+    first = h.run("cf plan " + FOLDER)
+    key = workflow.notice_key(first)
+    h.now += age * DAY
+    owner = occupy(h)
+    run = h.run("cf plan " + FOLDER, "failed")
+    assert run["expire_ttl"] - run["created_at"] == 90 * DAY
+    assert h.db.get(key)["expire_ttl"] >= run["expire_ttl"]
+    assert h.db.get("run#" + first["run_id"])["expire_ttl"] == first["expire_ttl"]
+    complete(h, owner)
+    h.now += wait * DAY
+    assert not collected(h, key)
+    h.run("cf plan " + FOLDER)
+    assert "ran later" in shown(h, run["result_comment_id"])
+    assert h.db.get("run#" + run["run_id"])["expire_ttl"] == run["expire_ttl"]
+
+
+def test_old_notice_ends_while_a_newer_one_is_followed(host, monkeypatch):
+    """Newer runs keep the shared row, and DynamoDB can still return a run past its deadline."""
+    h = host
+    existing(h)
+    owner, notices = occupy(h), []
+    for days in (60, 40):
+        notices.append(h.run("cf plan " + FOLDER, "failed"))
+        h.now += days * DAY
+    key, edits = workflow.notice_key(notices[0]), len(h.edits)
+    assert len(h.db.get(key)["skipped"]) == 2 and h.db.get("run#" + notices[0]["run_id"])
+    monkeypatch.setattr(workflow, "NOTICES_KEPT", 2)
+    notices.append(h.run("cf plan " + FOLDER, "failed"))
+    assert [item["run_id"] for item in h.db.get(key)["skipped"]] == [
+        run["run_id"] for run in notices[1:]
+    ]
+    complete(h, owner)
+    h.run("cf plan " + FOLDER)
+    texts = [shown(h, run["result_comment_id"]) for run in notices]
+    assert ["ran later" in text for text in texts] == [False, True, True]
+    assert "Target busy" in texts[0] and edits == 0
+    assert h.db.get(key)["skipped"] == []
+
+
+def test_expired_notice_gets_no_edit_from_a_result(host):
+    h = host
+    existing(h)
+    owner = occupy(h)
+    old = h.run("cf plan " + FOLDER, "failed")
+    complete(h, owner)
+    h.now += 90 * DAY + 60
+    h.run("cf plan " + FOLDER)
+    assert "Target busy" in shown(h, old["result_comment_id"])
+    assert h.db.get(workflow.notice_key(old))["skipped"] == []
+
+
+def test_notice_survives_the_collection_of_the_old_row(host, monkeypatch):
+    """DynamoDB deletes the expired row between this run's read and its write."""
+    h = host
+    existing(h)
+    key = workflow.notice_key(h.run("cf plan " + FOLDER))
+    h.now += 92 * DAY
+    owner = occupy(h)
+    pending, gone = h.accept(h.hook("cf plan " + FOLDER))["run_id"], []
+    before_notice_write(h, monkeypatch, pending, lambda: gone.append(collected(h, key)))
+    h.run_id = pending
+    h.step("prepare")
+    run = h.db.get("run#" + pending)
+    assert gone == [True] and h.db.get(key)["expire_ttl"] >= run["expire_ttl"]
+    complete(h, owner)
+    h.run("cf plan " + FOLDER)
+    assert "ran later" in shown(h, run["result_comment_id"])
+
+
+def test_result_that_overtakes_a_notice_is_kept_when_the_old_row_expires(host, monkeypatch):
+    """The result is saved in a row at its deadline. The notice still has to find it there."""
+    h = host
+    existing(h)
+    key = workflow.notice_key(h.run("cf plan " + FOLDER))
+    h.now += 90 * DAY - 30
+    owner = occupy(h)
+    pending = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    call, done = h.github, []
+
+    def reply(path, body=None, *verb):
+        if path == "issues/7/comments" and "Target busy" in body["body"] and not done:
+            done.append(True)
+            complete(h, owner)
+            h.run("cf plan " + FOLDER)
+            h.now += 60
+            assert not collected(h, key)
+            h.run_id = pending
+        return call(path, body, *verb)
+
+    monkeypatch.setattr(h, "github", reply)
+    h.run_id = pending
+    h.step("prepare")
+    assert done and "ran later" in shown(h, h.db.get("run#" + pending)["result_comment_id"])
+
+
 def ticking(monkeypatch):
     """Replace the controller's clock. Return its seconds in a list that a test can move."""
     now = [0]
@@ -1625,9 +1909,9 @@ def ticking(monkeypatch):
     return now
 
 
-def polled(h, folder):
-    """Bring a preview to the point where only Finish is missing."""
-    h.run_id = h.accept(h.hook("cf plan " + folder))["run_id"]
+def polled(h, folder, command="cf plan "):
+    """Bring a run to the point where only Finish is missing."""
+    h.run_id = h.accept(h.hook(command + folder))["run_id"]
     h.step("prepare")
     h.step("submit", folder=folder)
     h.engine(h.requests[-1])

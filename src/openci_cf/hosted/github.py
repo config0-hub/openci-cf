@@ -21,8 +21,8 @@ COMPARE_LIMIT = 300
 CONTROLLER_SECONDS = 480
 # Half of it, so slow answers still leave time for the reply.
 FILE_SECONDS = 240
-# Kept free for what follows the last request: that request's own timeouts, saving the run, releasing up
-# to 20 folders and editing one comment twice.
+# No optional request starts with less time left. It covers what follows the last one: that request's own
+# timeouts, saving the run, releasing up to 20 folders and editing one comment twice.
 SPARE_SECONDS = 90
 READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
 # The shortest and longest job the engine accepts, see transport.credentials.

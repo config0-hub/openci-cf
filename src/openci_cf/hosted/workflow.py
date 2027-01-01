@@ -115,10 +115,13 @@ def prepare(db, git, run):
             revisions[name] = db.lock(run, identities[name])["revision"]
         except TargetBusy as exc:
             revisions[name] = exc.revision
+            holders = run["target_holders"] = {name: exc.owner}
             for other in names:
                 if other not in revisions:
                     target = db.get("stack#" + identities[other]) or {}
                     revisions[other] = target.get("revision", 0)
+                    if "owner" in target:
+                        holders[other] = target["owner"]
             note_owner(db, run, name, exc.owner)
             if intent:
                 run["busy"].update(token_state(db, intent))
@@ -477,19 +480,30 @@ def deliver(git, run, text):
     return gates.posted_id(git.comment(run["notification_target"]["pr_number"], current(run, text)))
 
 
-def reported_by_holder(db, run):
-    """Name the folders whose checks come from the run that holds the target, for the same preview."""
-    busy = run.get("busy")
-    holder = db.get("run#" + busy["run_id"]) if busy else None
+def left_open(db, holder, folder):
+    """Tell whether a holder can leave an older check in place. Otherwise it sends its own before it ends."""
+    if not holder or holder["status"] == "infrastructure_error":
+        return True
+    row = db.get(holder["pk"], folder_key(folder)) if holder["status"] in TERMINAL else None
+    return bool(row) and uncertain(row)
+
+
+def reported_by_holder(db, run, name):
+    """Tell whether a run that this skipped preview found in its way reports the folder itself.
+
+    Every folder can have its own holder, and that one is asked first. Another one counts as well if it
+    previews the folder, because it may not have reached it yet or may have let go of it already.
+    """
+    holders = run.get("target_holders", {})
     same = ("action", "commit_hash", "ingress_source", "notification_target")
-    if not holder or any(holder.get(key) != run[key] for key in same):
-        return []
-    if holder["status"] in TERMINAL:
-        # It sends its checks before it ends. Stopped or unresolved, it can leave an older check in place.
-        row = db.get(holder["pk"], folder_key(busy["folder"]))
-        if holder["status"] == "infrastructure_error" or (row and uncertain(row)):
-            return []
-    return holder.get("selection", [])
+    for folder in sorted(holders, key=lambda folder: folder != name):
+        holder = db.get("run#" + holders[folder])
+        if left_open(db, holder, folder):
+            if folder == name:
+                return False
+        elif all(holder.get(key) == run[key] for key in same) and name in holder.get("selection", []):
+            return True
+    return False
 
 
 def reached_after(run, earlier, name):
@@ -501,19 +515,21 @@ def reached_after(run, earlier, name):
     return taken is not None and seen is not None and taken > seen
 
 
-def followed(db, run, name, target):
-    """Tell whether a later run of the same preview reports this folder. Its check is the newer one."""
+def reported_elsewhere(db, run, name, target):
+    """Tell whether another run of the same preview reports this folder. Its check stays."""
+    later = []
     for run_id in {target.get("owner"), target.get("last_plan")} - {None, run["run_id"]}:
-        later = db.get("run#" + run_id)
+        other = db.get("run#" + run_id)
         if (
-            later
-            and all(later.get(key) == run[key] for key in ("action", "commit_hash", "ingress_source"))
-            # A stopped run may report nothing.
-            and later["status"] != "infrastructure_error"
-            and reached_after(later, run, name)
+            other
+            and all(other.get(key) == run[key] for key in ("action", "commit_hash", "ingress_source"))
+            and reached_after(other, run, name)
         ):
-            return True
-    return False
+            later.append(other)
+    if later:
+        # The newest check counts. A stopped run may report nothing.
+        return any(other["status"] != "infrastructure_error" for other in later)
+    return reported_by_holder(db, run, name)
 
 
 def sendable(db, run, items):
@@ -525,11 +541,14 @@ def sendable(db, run, items):
     for name, status in items:
         identity_value = run.get("identities", {}).get(name)
         target = (db.get("stack#" + identity_value) if identity_value else None) or {}
-        held = target.get("owner") == run["run_id"]
-        if held or (status["state"] != "success" and not followed(db, run, name, target)):
+        if status["state"] == "success":
+            send = target.get("owner") == run["run_id"]
+        else:
+            send = not reported_elsewhere(db, run, name, target)
+        if send:
             yield name, status
         else:
-            logger.warning("Left out an outdated commit status for run %s", run["run_id"])
+            logger.warning("Left out a commit status for run %s", run["run_id"])
 
 
 def publish_checks(db, git, run, rows):
@@ -539,8 +558,7 @@ def publish_checks(db, git, run, rows):
     try:
         names = run.get("jobs") or run.get("selection") or run.get("folders") or []
         targets = git.settings["targets"]
-        elsewhere = reported_by_holder(db, run)
-        names = [name for name in names if name in targets and name not in elsewhere]
+        names = [name for name in names if name in targets]
         items = checks(run, rows, names, targets, run.get("result_comment_id"))
         missing = git.statuses(run["commit_hash"], sendable(db, run, items))
         if missing:
@@ -604,6 +622,17 @@ def answered(run, rows, freed, skipped, known):
     ]
 
 
+def noticed(db, run_id):
+    """Return a skipped run until its own retention ends. After that its notice is left alone."""
+    run = db.get("run#" + run_id)
+    return run if gates.retained(run) else None
+
+
+def extended(row, run):
+    """Keep the shared row at least as long as this run. Older notices still end with their own run."""
+    return dict(row, expire_ttl=max(row.get("expire_ttl", 0), run["expire_ttl"]))
+
+
 def retire(db, git, run, freed):
     """Save this result for the skipped notices it answers, and for one that is not saved yet.
 
@@ -611,7 +640,7 @@ def retire(db, git, run, freed):
     """
     rows = {name: db.get(run["pk"], folder_key(name)) for name in run["jobs"]}
     freed = [freed.get(name) for name in run["jobs"]]
-    earlier = cache(lambda run_id: db.get("run#" + run_id))
+    earlier = cache(lambda run_id: noticed(db, run_id))
 
     def record(row):
         now = int(time.time())
@@ -627,7 +656,7 @@ def retire(db, git, run, freed):
             if item["at"] >= now - CONTROLLER_SECONDS and item["run_id"] != run["run_id"]
         ]
         recent.append({"run_id": run["run_id"], "at": now, "freed": freed})
-        return dict(row, skipped=skipped, recent=recent[-NOTICES_KEPT:])
+        return dict(extended(row, run), skipped=skipped, recent=recent[-NOTICES_KEPT:])
 
     amend_notices(db, git, run, record)
 
@@ -636,6 +665,7 @@ def remember(db, git, run):
     """Save a skipped notice until every folder has a result. Some can have arrived in the meantime."""
     dropped = []
     earlier = cache(lambda *key: db.get(*key))
+    retained = cache(lambda run_id: noticed(db, run_id))
 
     def add(row):
         results = [None] * len(run["selection"])
@@ -648,10 +678,14 @@ def remember(db, git, run):
                     if name in run["selection"]
                 }
                 results = answered(other, rows, item["freed"], run, results)
-        saved = [item for item in row.get("skipped", []) if item["run_id"] != run["run_id"]]
+        saved = [
+            item
+            for item in row.get("skipped", [])
+            if item["run_id"] != run["run_id"] and retained(item["run_id"])
+        ]
         dropped[:] = saved[: -NOTICES_KEPT + 1]
         notice = {"run_id": run["run_id"], "results": results}
-        return dict(row, skipped=[*saved[-NOTICES_KEPT + 1 :], notice])
+        return dict(extended(row, run), skipped=[*saved[-NOTICES_KEPT + 1 :], notice])
 
     amend_notices(db, git, run, add)
     for item in dropped:
@@ -662,7 +696,7 @@ def remember(db, git, run):
 
 def correct(db, git, run, item):
     """Edit one skipped notice. Return whether nothing is left to do for it."""
-    skipped = db.get("run#" + item["run_id"])
+    skipped = noticed(db, item["run_id"])
     if not skipped:
         return True
     try:

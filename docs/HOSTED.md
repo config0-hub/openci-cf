@@ -499,8 +499,15 @@ name ends with a short suffix.
   could still save late. So the folders are held until the last check is sent. This is normally a
   few seconds. If GitHub does not answer, 20 folders can take several minutes. A command in that time
   finds them in use. If the checks fail, the folders are released all the same.
-* The service sends checks for as long as its controller has time. The controller stops after eight
-  minutes, and the service keeps the last 90 seconds to save the run and release the folders. Checks
+* A preview that was skipped for a busy folder leaves a folder's check to the run that held it, if
+  that run is the same kind of preview of the same commit on the same pull request. This is decided
+  for each folder, because several runs can hold the folders of one request. It does not matter
+  which of them ends first. A check from a later preview of the folder stays as well. Every other
+  folder in the request gets a red check. So does a folder whose holder was stopped or has an
+  unresolved result.
+* The service starts new checks for as long as its controller has time. The controller stops after
+  eight minutes. With 90 seconds left, the service starts no more checks, so that it can save the run
+  and release the folders. A check that is already on its way then can use part of that time. Checks
   that did not fit are not sent later.
 
 Some previews post no check. An earlier check for the same commit then stays as it was, even
@@ -512,7 +519,7 @@ if it is green. It describes the earlier preview, not the one that failed.
 | An automatic preview found more than 20 changed folders. It previews none of them. | Comment `cf plan FOLDER,FOLDER` with up to 20 folders at a time. |
 | The pull request changes no registered folder. | Nothing to do. |
 | That folder is not registered. Registered folders in the same command get a red check. | Correct the name, or ask an operator to register the folder. |
-| The same preview is already running. | Wait. The running one posts the check. |
+| The same preview of that folder is already running. | Wait. The running one posts the check. Other folders in your request can get a red check. |
 | The run was stopped from outside. If it was sending its checks at that moment, a green one can remain. | Check the run in the registry. Preview again once it is resolved. |
 | The preview was started through the API and not from the pull request. | Comment `cf plan FOLDER` on the pull request. |
 | GitHub refused the token. | The "accepted" comment says so. Check the token's permission, then preview again. |
@@ -560,7 +567,8 @@ notice stays as it was. It also stays if the workflow is stopped from outside, o
 not save the notice.
 
 The service follows up to 100 open notices for each pull request and kind of preview. When
-there are more, the oldest one is edited to say that it is no longer updated.
+there are more, the oldest one is edited to say that it is no longer updated. Each notice is followed
+for 90 days from its own request, however old the pull request is. After that it stays as it was.
 
 ### Apply and destroy history
 
@@ -637,15 +645,17 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   Preview comments no longer contain the plan as JSON. Read it from these rows.
   No openci-tf policy checks are synthesized. Runs can also carry the optional fields
   `change_comment_id`, `replaced_comment_id`, `progress_comment_id`, `result_comment_id`,
-  `checks_missing`, `checks_causes`, `target_revisions` and `busy`. `change_comment_id` is the comment that follows a change. It
+  `checks_missing`, `checks_causes`, `target_revisions`, `target_holders` and `busy`. After a skip,
+  `target_holders` has the run that held each busy folder. `change_comment_id` is the comment that follows a change. It
   differs from the prompt if `replaced_comment_id` names the prompt, or if the prompt is from
   an earlier release. A change that succeeded has no `result_comment_id`. Its result is in
   `change_comment_id`. If that comment could not be edited at the end, the result is in a later
   comment with the same run ID, and the registry does not record which one. Take the outcome
   from `status` and the folder rows, never from a comment. A confirmed change that stopped
   before its dispatch keeps `approved` in its folder row and has no `execution_id`.
-  `notice#<digest>/meta` rows hold skipped notices and the latest preview results, and expire like
-  runs.
+  `notice#<digest>/meta` rows hold skipped notices and the latest preview results. Such a row expires
+  with the newest run that wrote to it. This does not extend any run, and a notice in it is ignored
+  once its own run has expired.
 * For `gitops/pr_machine.py`, change the command prefix to `cf` in the openci-cf
   adapter. Match numeric `command_comment_id` exactly, with
   `notification_target.type=github_pr` and PR number. A destroy plan uses
