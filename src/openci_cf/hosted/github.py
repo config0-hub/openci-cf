@@ -21,6 +21,8 @@ COMPARE_LIMIT = 300
 FILE_SECONDS = 240
 READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
 STATUS_SECONDS = 60
+# The shortest and longest job the engine accepts, see transport.credentials.
+TIMEOUTS = (61, 3300)
 
 
 class ClosedPullRequest(Failure):
@@ -189,7 +191,14 @@ class GitHub:
 
     def edit(self, comment_id, text):
         require(len(text) < COMMENT_LIMIT, "Review too large")
-        self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+        call = (f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+        try:
+            self.request(*call)
+        except Refused:
+            raise
+        except READ_ERRORS:
+            # GitHub may have saved it and lost the answer. The same text can be set once more.
+            self.request(*call)
 
     def statuses(self, sha, items):
         """Post finished commit statuses. Return the folders whose status GitHub did not confirm."""
@@ -316,13 +325,11 @@ class GitHub:
         except Failure as exc:
             raise Failure(f"`{root}config.yaml`: {exc}") from None
         try:
-            cfg = config.parse(data, template, lambda name: self.file(sha, root + path(name)))
+            cfg = config.parse(data, template, lambda name: self.file(sha, root + path(name)), TIMEOUTS)
         except config.Problems as exc:
             report = exc.located(f"`{root}config.yaml`", text)
             raise (Unreadable if exc.unreadable else Failure)(report) from None
         binding = self.settings["targets"][folder]
-        require(
-            binding["identity"] == cfg["identity"] and 61 <= cfg["timeout"] <= 3300, "Target mismatch"
-        )
+        require(binding["identity"] == cfg["identity"], "Target mismatch")
         cfg["pin"] = digest([cfg["pin"], binding, self.settings["roles"], self.settings["external_id"]])
         return cfg

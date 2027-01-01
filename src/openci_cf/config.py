@@ -101,8 +101,11 @@ FIELDS = {
 }
 
 
-def parse(data, template, read_template):
-    """Validate the same inputs from a local folder or a pinned Git blob. Report every problem at once."""
+def parse(data, template, read_template, timeouts=None):
+    """Validate the same inputs from a local folder or a pinned Git blob. Report every problem at once.
+
+    The hosted service passes the shortest and longest timeout it can run.
+    """
     if not isinstance(data, dict):
         raise Problems([("", "Expected a mapping")], True)
     found, unreadable = [], []
@@ -134,7 +137,14 @@ def parse(data, template, read_template):
     if not unreadable and not any(field in parts for field, _ in found):
         check("cloudformation_stack_id", validate_identity, account, region, name, arn)
     timeout = data.get("timeout", 1650)
-    check("timeout", require, type(timeout) is int and timeout > 0, "Invalid timeout")
+    shortest, longest = timeouts or (1, None)
+    limits = f"from {shortest} to {longest}" if longest else "above 0"
+    check(
+        "timeout",
+        require,
+        type(timeout) is int and shortest <= timeout and (longest is None or timeout <= longest),
+        f"`timeout` must be a whole number of seconds {limits}",
+    )
     keys = data.get("output_keys", [])
     if isinstance(keys, str):
         keys = [k.strip() for k in keys.split(",")] if keys else []

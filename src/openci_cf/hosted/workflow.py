@@ -22,6 +22,7 @@ from .report import (
     RECONCILE,
     accepted,
     checks,
+    current,
     dispatch_possible,
     kept,
     outdated,
@@ -29,6 +30,7 @@ from .report import (
     uncertain,
     underway,
 )
+from .review import link
 
 logger = logging.getLogger(__name__)
 TERMINAL = ("succeeded", "failed", "infrastructure_error")
@@ -112,8 +114,9 @@ def prepare(db, git, run):
         except TargetBusy as exc:
             note_owner(db, run, name, exc.owner)
             if intent:
-                # Nothing consumes the token before every lock is held.
-                run["busy"].update(confirm_until=intent["expires_at"])
+                run["busy"].update(token_state(db, intent))
+            if run["action"] in gates.GRACE:
+                run["busy"].update(change_gate(git, run))
             raise
     if run["action"] in gates.GRACE:
         folder, _, _, source = check_mutation(db, git, run, intent, True)
@@ -144,17 +147,48 @@ def prepare(db, git, run):
     return prepared(run)
 
 
+def token_state(db, intent):
+    """Describe a confirmation that found its folder busy. Another run can have used it since."""
+    latest = db.get(intent["pk"])
+    if latest["used"]:
+        return {"confirm_state": "used", "confirm_consumer": latest["consumer"]}
+    state = "open" if latest["expires_at"] > time.time() else "expired"
+    return {"confirm_state": state, "confirm_until": latest["expires_at"]}
+
+
+def change_gate(git, run):
+    """Name a gate that would refuse this change if it were asked for again. Display only."""
+    first = run["checkpoint"].get("step_index", 1) - 1
+    found = {}
+    # A pipeline step needs its own gate and the gate of every later step.
+    for name in run["selection"][first:]:
+        request = {"action": gates.PREVIEW[run["action"]], "folder": name}
+        closed = gates.closed_gate(git.settings, request)
+        if not closed:
+            try:
+                cfg = git.config(run["commit_hash"], name, False)
+            except (*READ_ERRORS, yaml.YAMLError):
+                found = {"change_unchecked": True}
+                continue
+            closed = gates.closed_gate(git.settings, request, cfg)
+        if closed:
+            return {"change_blocked": closed}
+    return found
+
+
 def show(db, git, run, text):
     """Update the one comment of a confirmed change. Start a new one if it cannot be edited."""
-    if run.get("change_comment_id"):
+    own = run.get("change_comment_id")
+    if own:
         try:
-            return git.edit(run["change_comment_id"], kept(run, text))
+            return git.edit(own, current(run, text, own))
         except COMMENT_ERRORS:
             logger.warning("Could not update the prompt for run %s", run["run_id"])
-    posted = gates.posted_id(git.comment(run["notification_target"]["pr_number"], text))
-    run.pop("prompt", None)
-    run.update(change_comment_id=posted)
-    db.put(run)
+    posted = gates.posted_id(git.comment(run["notification_target"]["pr_number"], current(run, text)))
+    if posted:
+        # The prompt still asks for a confirmation that was used. Finish corrects it.
+        run.update(change_comment_id=posted, **({"replaced_comment_id": own} if own else {}))
+        db.put(run)
 
 
 def select_changed(git, run):
@@ -265,7 +299,8 @@ def submit(db, git, run, folder):
         # The job is already running. A lost update cannot change that, so it is not repeated here.
         try:
             text = underway(run, row, approved, started=now)
-            git.edit(run["change_comment_id"], kept(run, text))
+            own = run["change_comment_id"]
+            git.edit(own, current(run, text, own))
         except NOTICE_ERRORS:
             logger.warning("Could not update progress for run %s", run["run_id"])
     return {"pending": True}
@@ -395,11 +430,26 @@ def deliver(git, run, text):
     own = run.get("change_comment_id")
     if own:
         try:
-            git.edit(own, kept(run, text))
+            git.edit(own, current(run, text, own))
             return own
         except COMMENT_ERRORS:
             logger.warning("Could not update the change comment for run %s", run["run_id"])
-    return gates.posted_id(git.comment(run["notification_target"]["pr_number"], text))
+    return gates.posted_id(git.comment(run["notification_target"]["pr_number"], current(run, text)))
+
+
+def reported_by_holder(db, run):
+    """Name the folders whose checks come from the run that holds the target, for the same preview."""
+    busy = run.get("busy")
+    holder = db.get("run#" + busy["run_id"]) if busy else None
+    same = ("action", "commit_hash", "ingress_source", "notification_target")
+    if not holder or any(holder.get(key) != run[key] for key in same):
+        return []
+    if holder["status"] in TERMINAL:
+        # It can finish after this run was refused. Stopped or still holding its lock, it reports nothing.
+        target = db.get("stack#" + run["identities"][busy["folder"]])
+        if holder["status"] == "infrastructure_error" or target.get("owner") == busy["run_id"]:
+            return []
+    return holder.get("selection", [])
 
 
 def publish_checks(db, git, run, rows):
@@ -409,13 +459,8 @@ def publish_checks(db, git, run, rows):
     try:
         names = run.get("jobs") or run.get("selection") or run.get("folders") or []
         targets = git.settings["targets"]
-        names = [name for name in names if name in targets]
-        if run.get("busy"):
-            holder = db.get("run#" + run["busy"]["run_id"]) or {}
-            same = ("action", "commit_hash", "ingress_source", "notification_target")
-            if all(holder.get(key) == run[key] for key in same):
-                # The active run reports these folders for this commit itself.
-                names = [name for name in names if name not in holder.get("selection", [])]
+        elsewhere = reported_by_holder(db, run)
+        names = [name for name in names if name in targets and name not in elsewhere]
         missing = git.statuses(
             run["commit_hash"], checks(run, rows, names, targets, run.get("result_comment_id"))
         )
@@ -491,18 +536,22 @@ def notices(db, git, run):
 
 
 def settle(git, run, rows, posted):
-    """Turn the progress comment into a pointer. The run record stays the authority."""
-    comment_id = run.get("progress_comment_id") or run.get("change_comment_id")
+    """Turn this run's earlier comments into pointers. The run record stays the authority."""
+    shown = run.get("result_comment_id")
+    keys = ("progress_comment_id", "replaced_comment_id", "change_comment_id")
     # A change shows its result in its own comment, and an open prompt is a result of its own.
-    shown = comment_id == run.get("result_comment_id") or (
-        run.get("intent_id") and run["status"] == "succeeded"
-    )
-    if not comment_id or not registered(git, run) or shown:
+    earlier = [run[key] for key in keys if run.get(key) and run[key] != shown]
+    prompted = run.get("intent_id") and run["status"] == "succeeded"
+    if not earlier or not registered(git, run) or prompted:
         return
+    change = run["action"] in gates.GRACE
     if not posted:
         result = unconfirmed(run, rows)
     elif run.get("notification_failed"):
         result = "The result was posted, but it is not a complete review and cannot authorize a change."
+    elif change and shown:
+        url = link(run["repo_name"], run["notification_target"]["pr_number"], shown)
+        result = f"See the [result comment]({url}) for this run."
     else:
         result = "See the result comment for this run."
     if run.get("checks_missing"):
@@ -510,11 +559,13 @@ def settle(git, run, rows, posted):
             " GitHub did not confirm every commit status. The service's token may lack write access to "
             "commit statuses."
         )
-    try:
-        text = f"{NAMES[run['action']]} ended · run `{run['run_id']}`. {result}"
-        git.edit(comment_id, kept(run, text))
-    except COMMENT_ERRORS:
-        logger.warning("Could not update progress for run %s", run["run_id"])
+    ending = f", status `{run['status']}`" if change else ""
+    text = f"{NAMES[run['action']]} ended · run `{run['run_id']}`{ending}. {result}"
+    for comment_id in earlier:
+        try:
+            git.edit(comment_id, kept(run, text, comment_id))
+        except COMMENT_ERRORS:
+            logger.warning("Could not update progress for run %s", run["run_id"])
 
 
 def finish(db, git, run, failure=None, *, interrupted=False):
@@ -609,7 +660,7 @@ def interruption(db, git, run, rows):
             run["result_comment_id"] = deliver(git, run, text)
         else:
             # Repeating an edit cannot publish a second result.
-            git.edit(own, kept(run, text))
+            git.edit(own, current(run, text, own))
             run["result_comment_id"] = own
         return True
     except COMMENT_ERRORS:

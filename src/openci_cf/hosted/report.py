@@ -55,6 +55,29 @@ def dispatch_possible(row):
     return row.get("dispatch_possible", bool(row.get("execution_id")))
 
 
+# A failed change whose final stack status the worker read. The reasons are in SETTLED_ERRORS.
+ENDED = {
+    "DELETE_FAILED": "DELETE_FAILED",
+    "Stack execution ended in ROLLBACK_COMPLETE": "ROLLBACK_COMPLETE",
+    "Stack execution ended in UPDATE_ROLLBACK_COMPLETE": "UPDATE_ROLLBACK_COMPLETE",
+}
+
+
+def ended(row):
+    """Return the verified stack status after a failed change, or None if none was recorded."""
+    failed = row["status"] == "failed" and dispatch_possible(row)
+    return ENDED.get(row.get("reason")) if failed else None
+
+
+def confirmation(run):
+    """Tell an accepted confirmation from a refused one. Prepare saves jobs only after using the token."""
+    if "confirm" not in run:
+        return None
+    if run.get("jobs"):
+        return "accepted"
+    return {"failed": "refused", "infrastructure_error": "unverified"}.get(run["status"], "pending")
+
+
 def uncertain(row):
     return row["status"] == "infrastructure_error" and dispatch_possible(row)
 
@@ -233,7 +256,10 @@ def origin(run):
         event = {"opened": "opening this pull request", "synchronize": "a push"}[run["trigger_event"]]
         return f"Automatic preview of changed folders · {commit} · started by {event} from {code(actor)}"
     if "confirm" in run:
-        people = f"Confirmed by {code(actor)}"
+        state = confirmation(run)
+        people = f"{'Confirmed' if state == 'accepted' else 'Confirmation posted'} by {code(actor)}"
+        if state == "refused":
+            people += ", not accepted"
         if run.get("requester"):
             people = f"Requested by {code(run['requester'])} · " + people
     else:
@@ -291,11 +317,29 @@ def underway(run, row, plan, started=None):
     return SEPARATOR.join(part for part in parts if part)
 
 
-def kept(run, text):
+def kept(run, text, comment_id):
     """Leave the confirmation's machine-readable block in the comment that carried the prompt."""
-    return text + (
-        SEPARATOR + folded("Used confirmation", record(run["prompt"])) if run.get("prompt") else ""
-    )
+    carried = run.get("replaced_comment_id") or run.get("change_comment_id")
+    if not run.get("prompt") or comment_id != carried:
+        return text
+    return text + SEPARATOR + folded("Used confirmation", record(run["prompt"]))
+
+
+def current(run, text, comment_id=None):
+    """Finish the text of the comment that now follows a change. No ID means a new comment."""
+    earlier = [run.get("replaced_comment_id"), run.get("change_comment_id")]
+    pr = run["notification_target"]["pr_number"]
+    links = [
+        f"[an earlier one]({link(run['repo_name'], pr, number)})"
+        for number in earlier
+        if number and number != comment_id
+    ]
+    if links:
+        text += (
+            f"{SEPARATOR}This comment replaces {' and '.join(links)} for the same change. If that one still "
+            "asks for a confirmation or shows progress, it is out of date."
+        )
+    return kept(run, text, comment_id)
 
 
 def removed(names):
@@ -358,7 +402,10 @@ def verdict(run, row, mixed):
     if row and uncertain(row):
         return "error", f"{name} result unknown. Do not resubmit. See the pull request comment"
     if run.get("busy"):
-        return "error", f"{name} skipped. {run['busy']['folder']} is in use by another run"
+        folder = run["busy"]["folder"]
+        if run["busy"]["active"]:
+            return "error", f"{name} skipped. {folder} is in use by another run"
+        return "error", f"{name} skipped. Do not resubmit. An unresolved run still locks {folder}"
     if row and row["status"] != "succeeded":
         state = "failure" if row["status"] == "failed" else "error"
         return state, f"{name} failed. {plain(row.get('reason', 'No verified result'))}"
@@ -507,15 +554,35 @@ def request(verb, folder):
     return f"`cf {verb} {folder}`"
 
 
+def token_note(busy):
+    """Say what happened to a confirmation that found its folder busy."""
+    state = busy.get("confirm_state")
+    if state == "used":
+        return f"That confirmation was already used by run `{busy['confirm_consumer']}`. "
+    if state == "expired":
+        return f"Your confirmation was not used. It expired at {moment(busy['confirm_until'])}. "
+    return "Your confirmation was not used. "
+
+
 def after_busy(run, busy):
     """Say that nothing started, who holds the folder and how to ask again."""
     place = code(busy["folder"])
     unused = "No change was made. " if run["action"] in GRACE else ""
     if "confirm" in run:
-        unused += "Your confirmation was not used. "
+        unused = token_note(busy)
+        if busy.get("confirm_state") != "used":
+            unused = "No change was made. " + unused
+    blocked = ""
+    if busy.get("change_blocked"):
+        blocked = (
+            f" **For review only.** {run['action'].capitalize()} is blocked. "
+            f"{plain(busy['change_blocked'])}. An operator or a config change has to allow it."
+        )
     if not busy["active"]:
         return (
-            f"{unused}Nothing was queued. {place} is still locked by run `{busy['run_id']}`." + RECONCILE
+            f"{unused}Nothing was queued. {place} is still locked by run `{busy['run_id']}`."
+            + RECONCILE
+            + blocked
         )
     holder = f"run `{busy['run_id']}`"
     if busy.get("action") in NAMES:
@@ -524,13 +591,19 @@ def after_busy(run, busy):
         holder += f" ({NAMES[busy['action']].lower()} {source if number else 'outside a pull request'})"
     text = (
         f"{unused}Nothing was queued. {place} is in use by {holder}, which holds its lock. "
-        "Wait for that run's result, then "
+        "Wait for that run's result"
     )
-    again = f"comment `{read_command(run)}`"
+    if busy.get("confirm_state") == "used":
+        return text + "." + blocked
+    text += f", then comment `{read_command(run)}`"
     if run["action"] not in GRACE:
-        return text + again + "."
-    text += f"{again} and request the change with `{change_command(run)}`."
-    if busy.get("confirm_until"):
+        return text + "."
+    if blocked:
+        return text + " to review again." + blocked
+    if busy.get("change_unchecked"):
+        return text + ". Its reply says whether the change can be requested."
+    text += f" and request the change with `{change_command(run)}`."
+    if busy.get("confirm_state") == "open":
         text += (
             f" The confirmation you posted works until {moment(busy['confirm_until'])} if that run leaves "
             "the preview and the stack as they are."

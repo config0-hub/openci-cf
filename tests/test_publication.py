@@ -10,7 +10,7 @@ from test_hosted import FOLDER, SHA
 from test_results import CHANGES, CONFIG, existing, other, previewed, pull, refuse, respond
 
 from openci_cf.console import snapshot
-from openci_cf.hosted import gates, github
+from openci_cf.hosted import gates, github, workflow
 from openci_cf.hosted.github import COMMENT_LIMIT
 from openci_cf.hosted.ingress import usage
 from openci_cf.hosted.registry import folder_key
@@ -276,6 +276,201 @@ def test_prompt_from_an_earlier_release_still_works(host):
     assert shown(h, number) == text and "Apply complete" in h.comments[-1]
 
 
+def lose_edits(monkeypatch, h, times, *, saved=False, number=None, error=None):
+    """Lose the answers to the next edits. GitHub kept the text only if saved."""
+    call, left = h.github, [times]
+
+    def lossy(path, body=None, *verb):
+        if "PATCH" in verb and left[0] and path.endswith(f"/{number or path.split('/')[-1]}"):
+            left[0] -= 1
+            if saved:
+                call(path, body, *verb)
+            raise error or OSError("private")
+        return call(path, body, *verb)
+
+    monkeypatch.setattr(h, "github", lossy)
+    return left
+
+
+def through(h, token, lose, when):
+    """Confirm an apply and lose edits at one of its three stages. Return the run and its job count."""
+    if when == "confirm":
+        lose()
+    confirmed(h, token)
+    if when == "submit":
+        lose()
+    h.step("submit", folder=FOLDER)
+    h.engine(h.requests[-1])
+    h.step("poll", folder=FOLDER)
+    if when == "finish":
+        lose()
+    for _ in range(2):
+        h.step("finish")
+    return h.db.get("run#" + h.run_id)
+
+
+STAGES = ["confirm", "submit", "finish"]
+
+
+@pytest.mark.parametrize("saved_text", [True, False])
+@pytest.mark.parametrize("when", STAGES)
+def test_one_lost_edit_keeps_the_change_in_one_comment(host, monkeypatch, when, saved_text):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    count, sent = len(h.comments), len(h.requests)
+    run = through(h, token, lambda: lose_edits(monkeypatch, h, 1, saved=saved_text), when)
+    assert run["status"] == "succeeded" and len(h.requests) == sent + 1
+    assert len(h.comments) == count and "replaced_comment_id" not in run
+    assert shown(h, number).startswith("### ✅ Apply complete") and len(fence(shown(h, number))) == 1
+
+
+@pytest.mark.parametrize("saved_text", [True, False])
+@pytest.mark.parametrize("when", ["confirm", "finish"])
+def test_recovered_comment_points_to_the_result(host, monkeypatch, when, saved_text):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    block, count, sent = fence(shown(h, number)), len(h.comments), len(h.requests)
+    run = through(h, token, lambda: lose_edits(monkeypatch, h, 2, saved=saved_text), when)
+    assert run["status"] == "succeeded" and len(h.requests) == sent + 1
+    assert len(h.comments) == count + 1
+    old, result = shown(h, number), h.comments[-1]
+    assert old.startswith(
+        f"Apply ended · run `{h.run_id}`, status `succeeded`. See the [result comment]("
+    )
+    assert f"/pull/7#issuecomment-{h.comments.ids[-1]})" in old
+    assert "⏳" not in old and "apply confirm" not in old and "changes when" not in old
+    # The JSON stays where it was, so a reader never finds it twice.
+    assert fence(old) == block and not fence(result)
+    assert result.startswith("### ✅ Apply complete") and f"#issuecomment-{number})" in result
+    assert sum("### ✅ Apply complete" in text for text in h.comments) == 1
+
+
+def test_lost_submit_edit_is_followed_by_the_result(host, monkeypatch):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    count = len(h.comments)
+    through(h, token, lambda: lose_edits(monkeypatch, h, 2), "submit")
+    assert len(h.comments) == count and "Apply complete" in shown(h, number)
+
+
+@pytest.mark.parametrize("when", ["confirm", "finish"])
+def test_deleted_prompt_is_not_asked_for_twice(host, monkeypatch, when):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    gone = github.Refused("GitHub request failed")
+    left = []
+    run = through(
+        h,
+        token,
+        lambda: left.append(lose_edits(monkeypatch, h, 9, number=number, error=gone)),
+        when,
+    )
+    # One for the update that failed and one for the pointer.
+    assert left[0] == [7] and run["status"] == "succeeded"
+    assert h.comments[-1].startswith("### ✅ Apply complete")
+
+
+@pytest.mark.parametrize("when", ["confirm", "finish"])
+def test_failed_recovery_is_bounded_and_the_result_says_which_comment_is_old(host, monkeypatch, when):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    sent, left = len(h.requests), []
+    run = through(h, token, lambda: left.append(lose_edits(monkeypatch, h, 99, number=number)), when)
+    assert run["status"] == "succeeded" and len(h.requests) == sent + 1
+    assert left[0] == [95]  # Two tries for the update, two for the pointer, none on a repeated finish.
+    assert (
+        f"replaces [an earlier one](https://github.com/{h.settings['repo']}/pull/7#issuecomment-{number})"
+        in (h.comments[-1])
+    )
+    assert "it is out of date" in h.comments[-1]
+
+
+def test_every_replaced_comment_of_a_change_is_corrected(host, monkeypatch):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    left = lose_edits(monkeypatch, h, 2)
+    confirmed(h, token)
+    progress = h.comments.ids[-1]
+    assert progress != number and "Apply confirmed" in h.comments[-1]
+    h.step("submit", folder=FOLDER)
+    h.engine(h.requests[-1])
+    h.step("poll", folder=FOLDER)
+    left[0] = 2
+    h.step("finish")
+    for old in (number, progress):
+        assert shown(h, old).startswith(
+            "Apply ended"
+        ) and f"#issuecomment-{h.comments.ids[-1]})" in shown(h, old)
+    assert [len(fence(shown(h, n))) for n in (number, progress, h.comments.ids[-1])] == [1, 0, 0]
+
+
+def test_lost_replacement_leaves_the_result_to_the_prompt(host, monkeypatch):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    call = h.github
+
+    def lost(path, body=None, *verb):
+        answer = call(path, body, *verb)
+        if path == "issues/7/comments" and "Apply confirmed" in body["body"]:
+            raise OSError("private")
+        return answer
+
+    monkeypatch.setattr(h, "github", lost)
+    run = through(h, token, lambda: lose_edits(monkeypatch, h, 2), "confirm")
+    assert run["change_comment_id"] == number and "Apply complete" in shown(h, number)
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_interrupted_change_corrects_the_prompt_it_could_not_edit(host, monkeypatch, sent):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    lose_edits(monkeypatch, h, 2)
+    confirmed(h, token)
+    if sent:
+        h.step("submit", folder=FOLDER)
+    for _ in range(2):
+        h.step("abort")
+    result, old = h.comments[-1], shown(h, number)
+    assert old.startswith("Apply ended") and "status `infrastructure_error`" in old
+    assert f"#issuecomment-{h.comments.ids[-1]})" in old and len(fence(old)) == 1
+    assert ("Do not resubmit" in result) == sent and "⏳" not in result
+
+
+@pytest.mark.parametrize("setting", ["repo", "trigger_id"])
+def test_changed_registration_corrects_no_replaced_comment(host, monkeypatch, setting):
+    h = host
+    existing(h)
+    number, token = prompted(h)
+    lose_edits(monkeypatch, h, 2)
+    confirmed(h, token)
+    h.step("submit", folder=FOLDER)
+    h.engine(h.requests[-1])
+    h.step("poll", folder=FOLDER)
+    before = list(h.comments)
+    h.settings[setting] = "different/repo" if setting == "repo" else "different"
+    h.step("finish")
+    assert list(h.comments) == before and "Confirm apply" in shown(h, number)
+
+
+def test_recovery_never_touches_the_next_prompt(host, monkeypatch):
+    h = host
+    existing(h)
+    _, token = prompted(h)
+    through(h, token, lambda: lose_edits(monkeypatch, h, 2), "confirm")
+    second, token = prompted(h)
+    before = shown(h, second)
+    h.step("finish")
+    assert shown(h, second) == before and f"cf apply confirm {token}" in before
+
+
 @pytest.mark.parametrize("cause", ["used", "expired", "unapproved", "wrong"])
 def test_refused_confirmation_leaves_the_prompt_alone(host, cause):
     h = host
@@ -290,6 +485,8 @@ def test_refused_confirmation_leaves_the_prompt_alone(host, cause):
     h.run("cf apply confirm " + ("00000000" if cause == "wrong" else token), "failed")
     assert shown(h, number) == before and len(h.requests) == sent
     assert h.comments.ids[-1] != number and "not started" in "".join(h.comments[-2:])
+    assert "Confirmation posted by `ci-service`, not accepted" in h.comments[-1]
+    assert "Confirmed by" not in h.comments[-1]
 
 
 @pytest.mark.parametrize("active", [True, False])
@@ -311,6 +508,7 @@ def test_busy_confirmation_says_nothing_started_and_who_holds_the_folder(host, a
     assert "No change was made. Your confirmation was not used. Nothing was queued." in text
     assert owner in text and "config" not in text.split("<details>")[0]
     assert ("Do not resubmit" in text) != active
+    assert ("works until" in text) == active
     if active:
         assert "(preview from [PR #7]" in text and f"`cf apply {FOLDER}`" in text
     assert shown(h, number) == before and len(h.requests) == sent
@@ -318,6 +516,115 @@ def test_busy_confirmation_says_nothing_started_and_who_holds_the_folder(host, a
     if active:
         row = snapshot("runs", "demo", None)[1]["runs"][0]
         assert (row["busy_action"], row["busy_pr_number"]) == ("plan", 7)
+
+
+def occupy(h, command="cf drift " + FOLDER):
+    """Let another run hold the folder."""
+    h.run_id = h.accept(h.hook(command))["run_id"]
+    h.step("prepare")
+    h.step("submit", folder=FOLDER)
+    return h.run_id
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("gate", ["service", "registration", "config"])
+@pytest.mark.parametrize("command", ["apply", "destroy", "confirm"])
+def test_busy_change_behind_a_closed_gate_is_review_only(host, command, gate, active):
+    h = host
+    existing(h)
+    action, token = command, None
+    if command == "confirm":
+        action, token = "apply", prompted(h)[1]
+    if gate == "service":
+        h.settings["enable_apply"] = False
+    elif gate == "registration":
+        h.target[action] = False
+    else:
+        h.data = dict(h.data, **{action: {"allow": False}})
+    occupy(h)
+    if not active:
+        h.step("abort")
+    sent = len(h.requests)
+    h.run(f"cf apply confirm {token}" if token else f"cf {action} {FOLDER}", "failed")
+    text = h.comments[-1]
+    reason = {
+        "service": "`enable_apply`",
+        "registration": f"registration does not allow {action}",
+        "config": f"(`{action}.allow`)",
+    }[gate]
+    assert f"**For review only.** {action.capitalize()} is blocked." in text and reason in text
+    assert f"`cf {action} " not in text and "works until" not in text
+    assert len(h.requests) == sent and "Target busy" in text
+    assert ("Do not resubmit" in text) != active
+    if token:
+        assert h.db.get("intent#" + token)["used"] is False
+
+
+def test_busy_change_with_only_the_other_gate_closed_is_still_offered(host):
+    h = host
+    existing(h)
+    h.target["destroy"] = False
+    occupy(h)
+    h.run("cf apply " + FOLDER, "failed")
+    assert f"`cf apply {FOLDER}`" in h.comments[-1] and "review only" not in h.comments[-1]
+
+
+def test_busy_pipeline_step_names_a_closed_later_step(host):
+    h = host
+    other(h)
+    existing(h, h.stack, h.second)
+    h.pipeline = {"steps": [{"folder": FOLDER}, {"folder": "other"}]}
+    h.settings["targets"]["other"]["apply"] = False
+    occupy(h)
+    h.run("cf apply pipeline demo step 1", "failed")
+    assert "does not allow apply for `other`" in h.comments[-1]
+    assert "cf apply pipeline" not in h.comments[-1]
+
+
+def test_busy_change_with_an_unreadable_config_offers_only_a_preview(host, monkeypatch):
+    h = host
+    existing(h)
+    occupy(h)
+    h.data = dict(h.data, aws_account_id="12")
+    h.run("cf apply " + FOLDER, "failed")
+    assert (
+        "`cf apply" not in h.comments[-1]
+        and "says whether the change can be requested" in h.comments[-1]
+    )
+
+
+def test_busy_expired_confirmation_promises_nothing(host):
+    h = host
+    existing(h)
+    _, token = prompted(h)
+    expires = h.db.get("intent#" + token)["expires_at"]
+    h.now += 900
+    occupy(h)
+    h.run("cf apply confirm " + token, "failed")
+    text = h.comments[-1]
+    assert f"It expired at {gates.moment(expires)}." in text and "works until" not in text
+    assert f"`cf apply {FOLDER}`" in text and not h.db.get("intent#" + token)["used"]
+
+
+def test_confirmation_used_between_two_reads_is_called_used(host, monkeypatch):
+    h = host
+    existing(h)
+    _, token = prompted(h)
+    second = h.accept(h.hook("cf apply confirm " + token))["run_id"]
+    select, owners = gates.selection, []
+
+    def overtaken(git, run, intent=None):
+        if run["run_id"] == second and not owners:
+            owners.append(None)
+            confirmed(h, token)
+            owners[0] = h.run_id
+        return select(git, run, intent)
+
+    monkeypatch.setattr(gates, "selection", overtaken)
+    workflow.handler({"run_id": second, "phase": "prepare"}, None)
+    text = h.comments[-1]
+    assert f"already used by run `{owners[0]}`" in text and "was not used" not in text
+    assert "works until" not in text and "`cf apply" not in text and "No change was made" not in text
 
 
 # Folder checks
@@ -422,6 +729,37 @@ def test_busy_preview_does_not_overwrite_the_active_one(host):
     h.head = NEXT
     h.run("cf plan " + FOLDER, "failed")
     assert [item[:3] for item in h.statuses] == [(NEXT, PLAN, "error")]
+
+
+@pytest.mark.parametrize("phase", ["finalize", "abort"])
+def test_stopped_holder_leaves_no_green_check(host, phase):
+    h = host
+    existing(h)
+    h.run("cf plan " + FOLDER)
+    assert h.statuses[-1][2] == "success"
+    occupy(h, "cf plan " + FOLDER)
+    h.step(phase)
+    h.run("cf plan " + FOLDER, "failed")
+    assert h.statuses[-1][:3] == (SHA, PLAN, "error")
+    assert "Do not resubmit" in h.statuses[-1][3] and "unresolved" in h.statuses[-1][3]
+
+
+def test_holder_that_finishes_first_keeps_its_green_check(host, monkeypatch):
+    h = host
+    existing(h)
+    owner = occupy(h, "cf plan " + FOLDER)
+    second = h.accept(h.hook("cf plan " + FOLDER))["run_id"]
+    publish, overtaken = workflow.publish_checks, []
+
+    def late(db, git, run, rows):
+        if run["run_id"] == second and not overtaken:
+            overtaken.append(True)
+            complete(h, owner)
+        publish(db, git, run, rows)
+
+    monkeypatch.setattr(workflow, "publish_checks", late)
+    workflow.handler({"run_id": second, "phase": "prepare"}, None)
+    assert overtaken and [item[2] for item in h.statuses] == ["success"]
 
 
 @pytest.mark.parametrize(
@@ -601,6 +939,35 @@ def test_every_config_problem_has_a_file_line_and_no_value(host, monkeypatch):
         f"**Next:** Correct the cause. If it is in this pull request, push the fix. Then comment `cf plan {FOLDER}`."
         in posted
     )
+
+
+@pytest.mark.parametrize("value", ["30", "60", "3301", "0", "-5", "true", "'private-4'", "90.5"])
+def test_timeout_outside_the_limits_names_the_place_and_the_limits(host, monkeypatch, value):
+    h = host
+    text = (
+        f"aws_account_id: '{ACCOUNT}'\naws_default_region: {REGION}\nstack_name: example\n"
+        f"template_body: '{{}}'\ntimeout: {value}\n"
+    )
+    monkeypatch.setattr(github.GitHub, "file", lambda *args: text)
+    h.run("cf plan " + FOLDER, "failed")
+    posted = h.comments[-1]
+    assert (
+        f"1 problem in `{FOLDER}{CONFIG}`. line 5: `timeout` must be a whole number of seconds "
+        "from 61 to 3300" in posted
+    )
+    assert "Target mismatch" not in posted and "private" not in posted and not h.requests
+    assert "timeout" in h.statuses[-1][3]
+
+
+@pytest.mark.parametrize("value", [61, 3300])
+def test_timeout_limits_are_included(host, value):
+    h = host
+    git = github.GitHub(h.settings)
+    h.data = dict(h.data, timeout=value)
+    assert git.config(SHA, FOLDER, True)["timeout"] == value
+    h.data = dict(h.data, stack_name="different")
+    with pytest.raises(github.Failure, match="^Target mismatch$"):
+        git.config(SHA, FOLDER, True)
 
 
 def test_long_config_errors_from_every_folder_fit_one_comment():
