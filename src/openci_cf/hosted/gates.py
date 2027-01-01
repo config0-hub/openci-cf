@@ -7,6 +7,7 @@ import time
 from ..cloudformation import require
 from .github import digest
 from .registry import folder_key
+from .review import code, destructive, impact, outline, unmerged
 
 PREVIEW = {"apply": "plan", "destroy": "plan_destroy"}
 GRACE = {"apply": 15, "destroy": 60}
@@ -187,30 +188,44 @@ def checked_plan(db, git, run, configs, targets):
     return checked, selected
 
 
-def impact(plan):
-    def count(number, noun):
-        return f"{number} {noun}" + ("" if number == 1 else "s")
+def closed_gate(settings, row):
+    """Name a gate that would refuse this preview's change. Display only, checked_plan decides."""
+    action = "destroy" if row["action"] == "plan_destroy" else "apply"
+    folder = row["folder"]
+    if settings.get("enable_apply") is not True:
+        return "Mutations disabled"
+    if row.get("change_allowed") is False:
+        return f"Folder `{folder}` blocks `{action}.allow`"
+    if settings["targets"].get(folder, {}).get(action) is not True:
+        return f"Target blocks {action} for `{folder}`"
+    return None
 
-    if "resources" in plan:
-        return (
-            f"**DESTROY this stack.** The inventory lists {count(len(plan['resources']), 'resource')}. "
-            "Deletion can cause permanent data loss. Check each resource's deletion policy."
-        )
-    changes = plan["changes"]
-    removals = sum(item["Action"] == "Remove" for item in changes)
-    replacements = sum(
-        item.get("Replacement") == "True"
-        or ("Replacement" not in item and item.get("PolicyAction", "").startswith("ReplaceAnd"))
-        for item in changes
-    )
-    conditional = sum(item.get("Replacement") == "Conditional" for item in changes)
-    return (
-        f"**This change set lists {count(removals, 'removal')}, {count(replacements, 'replacement')} "
-        f"and {count(conditional, 'conditional replacement')}.**"
-    )
+
+def unmerged_apply(git, run, target):
+    """Find the unmerged PR that last applied this stack. Advice only, so a failed read is unknown."""
+    last = target.get("last_apply")
+    if (
+        not last
+        or last["repo_name"] != run["repo_name"]
+        or last["pr_number"] == run["notification_target"]["pr_number"]
+    ):
+        return None
+    state = git.pull_state(last["pr_number"])
+    if state == "merged":
+        return None
+    return {
+        "pr_number": last["pr_number"],
+        "applied_at": last["applied_at"],
+        "state": state,
+        "checked_at": int(time.time()),
+    }
 
 
 def issue(db, git, run, checked, target, source):
+    plan = source["plan"]
+    folder = checked["folders"][0]
+    # Another PR can apply between the preview and this prompt. Look again before the token's clock starts.
+    advisory = unmerged_apply(git, run, target)
     token = secrets.token_hex(4)
     intent = dict(
         pk="intent#" + token,
@@ -227,6 +242,8 @@ def issue(db, git, run, checked, target, source):
     target.update(intent_id=intent["intent_id"])
     db.put(target)
     run.update(intent_id=intent["intent_id"], source_run_id=checked["source_run_id"])
+    if advisory:
+        run.update(unmerged=advisory)
     db.put(run)
     block = {
         "intent_id": intent["intent_id"],
@@ -235,14 +252,28 @@ def issue(db, git, run, checked, target, source):
         "pipeline": intent.get("pipeline"),
         "step": intent.get("step_index"),
     }
-    git.comment(
-        intent["pr_number"],
-        f"openci-cf {intent['action']} `{checked['folders'][0]}` from plan `{checked['source_run_id']}`"
-        f" at `{intent['commit_hash']}`.\n\n"
-        f"Account `{source['account']}` · Region `{source['region']}` · Stack `{source['stack_id']}`\n\n"
-        f"{impact(source['plan'])}\n\nConfirm within ten minutes with "
-        f"`cf {intent['action']} confirm {token}`\n\n```json\n{json.dumps(block)}\n```",
+    action = intent["action"]
+    place = (
+        f" · Pipeline {code(intent['pipeline'])} step {intent['step_index']} of {intent['step_count']}"
+        if intent.get("pipeline")
+        else ""
     )
+    parts = [
+        f"### {'⚠️ ' if destructive(plan) else ''}Confirm {action} of `{folder}`: {outline(plan)}",
+        f"Account `{source['account']}` · Region `{source['region']}` · Stack `{source['stack_id']}`{place}",
+        impact(plan),
+        unmerged(run["repo_name"], [(folder, plan, advisory)] if advisory else [], action),
+        (
+            f"From plan `{checked['source_run_id']}` at `{intent['commit_hash']}`. "
+            f"Requested by {code(run['actor'])}."
+        ),
+        (
+            f"**Next:** confirm within ten minutes with `cf {action} confirm {token}`. "
+            f"The change starts at least {GRACE[action]} seconds later."
+        ),
+        f"```json\n{json.dumps(block)}\n```",
+    ]
+    git.comment(intent["pr_number"], "\n\n".join(part for part in parts if part))
 
 
 def authorize(db, run, intent, checked, target, consume):

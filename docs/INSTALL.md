@@ -63,8 +63,32 @@ fresh deployment for this check.
 Complete [hosted steps 4–7](HOSTED.md#operator-installation) separately. Check
 target role trust against `ControllerRoleArn`, restrict API callers, and configure
 the GitHub issue comment webhook at `WebhookUrl` with JSON, TLS verification and
-the registered HMAC secret. Exercise reads before enabling changes. Verify does
+the registered HMAC secret. Add the pull request event only if you turn on
+[automatic previews](HOSTED.md#automatic-previews). Exercise reads before enabling changes. Verify does
 not exercise the webhook, permissions, engine or targets. Replan after upgrades.
+
+### Upgrade to outcome-first results
+
+This upgrade needs the new ZIP only. Template parameters, IAM roles and the GitHub token
+stay the same.
+
+* **Automatic previews stay off.** Existing webhooks and registration secrets behave as
+  before. Read the [side effects](HOSTED.md#side-effects-to-accept-before-enabling) before
+  you set `auto_preview`.
+* **Comments have a new layout.** Result comments no longer contain the plan as JSON, and
+  the "accepted" comment is edited when the run ends. A script that reads the plan from a
+  comment must use the [registry rows](HOSTED.md#config0-facing-contract). The JSON block
+  in the confirmation prompt keeps its fields.
+* **Wording is stricter.** "No changes" needs an explicit answer from CloudFormation. An
+  unread destroy inventory shows the stack status, not zero. Match on registry fields, not
+  on comment text.
+* **The unmerged apply warning starts empty.** It needs one verified apply after the
+  upgrade for each stack.
+* **Upgrade the console on operator machines too.** The registry fields it adds are
+  optional, so older runs still open.
+
+To go back, install the earlier commit under a new key and replan. Set `auto_preview` to
+`false` first. The earlier version ignores pull request events.
 
 ## Remove only this controller
 

@@ -4,7 +4,8 @@ import base64
 import hashlib
 import json
 import re
-from http.client import HTTPSConnection
+import time
+from http.client import HTTPException, HTTPSConnection
 from urllib.parse import quote
 
 import yaml
@@ -13,6 +14,12 @@ from .. import config
 from ..cloudformation import Failure, require
 
 COMMENT_LIMIT = 60000
+FILE_LIMIT = 3000
+# GitHub compares two commits with at most 300 files and does not say when it left some out.
+COMPARE_LIMIT = 300
+# Half of the controller's Lambda timeout, so slow answers still leave time for the reply.
+FILE_SECONDS = 240
+READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
 
 
 class ClosedPullRequest(Failure):
@@ -70,6 +77,24 @@ def command(body):
     return {"action": action, "folders": folders(args[0].split(","))}
 
 
+def unmoved(first, later, sha):
+    """The compared commits are the pull request's only if it stays the same around the reads."""
+    require(later["head"]["sha"] == sha, "Head moved")
+
+    def place(pull):
+        head, base = pull["head"], pull["base"]
+        return (
+            pull["state"],
+            head["repo"]["full_name"],
+            base["repo"]["full_name"],
+            base["ref"],
+            base["sha"],
+            pull["changed_files"],
+        )
+
+    require(place(later) == place(first), "Pull request changed while its files were read")
+
+
 class DataLoader(config.Loader):
     def compose_node(self, parent, index):
         require(not self.check_event(yaml.AliasEvent), "YAML aliases disabled")
@@ -80,13 +105,15 @@ class GitHub:
     def __init__(self, settings):
         self.settings = settings
         self.repo = settings["repo"]
+        self.states = {}
         require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo), "Invalid registration")
 
-    def request(self, suffix, body=None):
+    def request(self, suffix, body=None, method=None):
+        method = method or ("GET" if body is None else "POST")
         conn = HTTPSConnection("api.github.com", timeout=8)
         try:
             conn.request(
-                "GET" if body is None else "POST",
+                method,
                 f"/repos/{self.repo}/{suffix}",
                 None if body is None else json.dumps(body).encode(),
                 {
@@ -96,12 +123,13 @@ class GitHub:
                 },
             )
             response = conn.getresponse()
-            require(response.status == (200 if body is None else 201), "GitHub request failed")
-            return json.loads(response.read(2**20))
+            require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
+            # A comparison includes patches, and a tree names every file. Larger answers fail to parse.
+            return json.loads(response.read(2**25))
         finally:
             conn.close()
 
-    def head(self, pr, actor, approval=False):
+    def pull(self, pr, actor):
         require(actor in self.settings["operators"], "Unauthorized operator")
         permission = self.request(f"collaborators/{quote(actor, safe='')}/permission")
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
@@ -115,8 +143,12 @@ class GitHub:
             and pull["base"]["ref"] == self.settings["base"],
             "Untrusted PR",
         )
+        require(re.fullmatch("[0-9a-f]{40}", pull["head"]["sha"]), "Invalid commit")
+        return pull
+
+    def head(self, pr, actor, approval=False):
+        pull = self.pull(pr, actor)
         sha = pull["head"]["sha"]
-        require(re.fullmatch("[0-9a-f]{40}", sha), "Invalid commit")
         if approval and self.settings.get("require_approval", True) is not False:
             latest = {}
             for page in range(1, 11):
@@ -142,7 +174,86 @@ class GitHub:
 
     def comment(self, pr, text):
         require(len(text) < COMMENT_LIMIT, "Review too large")
-        self.request(f"issues/{pr}/comments", {"body": text})
+        return self.request(f"issues/{pr}/comments", {"body": text})
+
+    def edit(self, comment_id, text):
+        self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+
+    def pull_state(self, pr):
+        """Read an earlier PR once. Any failure is unknown, never merged."""
+        if pr not in self.states:
+            try:
+                pull = self.request(f"pulls/{pr}")
+                merged = pull["merged"] is True
+                self.states[pr] = (
+                    "merged" if merged else {"open": "open", "closed": "closed"}[pull["state"]]
+                )
+            except READ_ERRORS:
+                self.states[pr] = "unknown"
+        return self.states[pr]
+
+    def compared(self, base, sha, expected, read):
+        """Return the files present at the head and the files gone, between two fixed commits.
+
+        The pull request's own file list follows its current head, so its pages can describe
+        different commits. Commit SHAs in the request leave nothing to move.
+        """
+        comparison = read(f"compare/{base}...{sha}?per_page=1")
+        if expected < COMPARE_LIMIT:
+            files = comparison["files"]
+            require(
+                len(files) == len({item["filename"] for item in files}) == expected,
+                "Incomplete list of changed files",
+            )
+            names = {item["filename"] for item in files if item["status"] != "removed"}
+            removed = {item["filename"] for item in files if item["status"] == "removed"}
+            removed |= {item["previous_filename"] for item in files if item["status"] == "renamed"}
+            return names, removed
+        # Compare from the merge base, or later changes on the base branch would count as well.
+        ancestor = comparison["merge_base_commit"]["sha"]
+        require(re.fullmatch("[0-9a-f]{40}", ancestor), "Invalid commit")
+        before, after = self.tree(ancestor, read), self.tree(sha, read)
+        # A rename shows as one file gone and one file added, which selects the same folders.
+        return {name for name in after if after[name] != before.get(name)}, before.keys() - after.keys()
+
+    def tree(self, sha, read):
+        """Map the files that can select a folder or a pipeline to their mode and content SHA."""
+        listing = read(f"git/trees/{sha}?recursive=1")
+        require(listing["truncated"] is False, "Incomplete list of changed files")
+        return {
+            item["path"]: (item["mode"], item["sha"])
+            for item in listing["tree"]
+            if item["type"] != "tree" and ".openci_cf/" in item["path"]
+        }
+
+    def changed_folders(self, pr, actor, sha):
+        """Match the PR's files to registered folders. The hosted parser reads only .openci_cf/."""
+        deadline = time.monotonic() + FILE_SECONDS
+
+        def timely(answer):
+            require(time.monotonic() < deadline, "Changed files took too long to read")
+            return answer
+
+        pull = timely(self.pull(pr, actor))
+        unmoved(pull, pull, sha)
+        base, expected = pull["base"]["sha"], pull["changed_files"]
+        require(re.fullmatch("[0-9a-f]{40}", base), "Invalid commit")
+        require(type(expected) is int and expected <= FILE_LIMIT, "Incomplete list of changed files")
+        names, removed = self.compared(base, sha, expected, lambda suffix: timely(self.request(suffix)))
+        unmoved(pull, timely(self.pull(pr, actor)), sha)
+        changed = names | removed
+        affected = [
+            name
+            for name in sorted(self.settings["targets"])
+            if any(item.startswith(name + "/.openci_cf/") for item in changed)
+        ]
+        gone = [name for name in affected if name + "/.openci_cf/config.yaml" in removed - names]
+        pipelines = [
+            match[1]
+            for item in sorted(names)
+            if (match := re.fullmatch(r"\.openci_cf/pipelines/([A-Za-z0-9_.-]+)\.yaml", item))
+        ]
+        return [name for name in affected if name not in gone], gone, pipelines[:5]
 
     def file(self, sha, name):
         blob = self.request(f"contents/{name}?ref={sha}")

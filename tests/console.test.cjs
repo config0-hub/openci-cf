@@ -7,6 +7,7 @@ const context=vm.createContext({})
 for(const file of ['data','components','detail']){
   vm.runInContext(fs.readFileSync(__dirname+'/../src/openci_cf/console_assets/'+file+'.js','utf8'),context)
 }
+const js=source=>vm.runInContext(source,context)
 const run={run_id:'abc',repo_name:'org/repo',pipeline:'demo',action:'plan',status:'succeeded',created_at:1}
 const rows=(...items)=>context.records({source:'DynamoDB',at:2,runs:items.map(item=>({...run,...item}))})
 
@@ -14,7 +15,7 @@ test('policy implies replacement only when Replacement is absent',()=>{
   const change={Action:'Modify',PolicyAction:'ReplaceAndDelete'}
   const [risk,explicit]=rows({changes:[change]},{changes:[{...change,Replacement:'False'}]})
   assert.ok(risk.risk&&risk.attention)
-  assert.match(context.result(risk),/Replacement risk/)
+  assert.match(context.result(risk),/1 replacement/)
   assert.equal(explicit.risk,false)
 })
 
@@ -212,6 +213,140 @@ test('refresh keeps the execution filter selectable after the last active run fi
   assert.match(options,/<option selected>In progress<\/option>/)
   context.state.execution=''
   assert.equal(context.scopeRows().length,1)
+})
+
+test('native effects count removals, replacements and unclassified changes apart',()=>{
+  const changes=[
+    {Action:'Add',LogicalResourceId:'New'},{Action:'Import',LogicalResourceId:'Old'},
+    {Action:'Modify',LogicalResourceId:'Same',Replacement:'False'},
+    {Action:'Modify',LogicalResourceId:'Maybe',Replacement:'Conditional'},
+    {Action:'Modify',LogicalResourceId:'Swap',Replacement:'True',ResourceType:'AWS::CloudFormation::Stack'},
+    {Action:'Remove',LogicalResourceId:'Gone'}]
+  const [r]=rows({folder:'a',folder_status:'succeeded',changes})
+  assert.deepEqual(Array.from(r.totals),[1,3,1])
+  assert.equal(r.others,1)
+  assert.equal(js('warningLabel')(r),'1 removal, 1 replacement, 1 conditional replacement')
+  const text=context.evidence(r)
+  const order=['Gone','Swap','Maybe','Same','New','Old'].map(name=>text.indexOf('<code>'+name))
+  assert.deepEqual(order,[...order].sort((a,b)=>a-b))
+  assert.match(text,/nested stacks are not shown or counted/)
+  assert.match(text,/aria-label="Search resources".*data-risky aria-pressed="false"/s)
+  const names=patch=>Array.from(context.matching(r,(js('patch=>Object.assign(find,patch)')(patch),r.changes)),c=>c.LogicalResourceId)
+  assert.deepEqual(names({risky:true}),['Maybe','Swap','Gone'])
+  assert.deepEqual(names({risky:true,query:'cloudformation'}),['Swap'])
+  assert.deepEqual(names({risky:false,query:'absent'}),[])
+  assert.match(context.evidence(r),/No matching resources/)
+  names({query:''})
+})
+
+test('only the current finding of each target needs attention',()=>{
+  Object.assign(context,{view:'drift',isDrift:()=>true})
+  const check={action:'drift',status:'succeeded',folder_status:'succeeded'}
+  const [running,clean,old,otherOld]=rows(
+    {...check,run_id:'4',folder:'a',status:'running',folder_status:'running'},
+    {...check,run_id:'3',folder:'a',drift_detected:false},
+    {...check,run_id:'2',folder:'a',drift_detected:true},
+    {...check,run_id:'1',folder:'b',drift_detected:true})
+  assert.equal(js('latestDrift')(running),clean)
+  assert.deepEqual([running,clean,old,otherOld].map(r=>r.attention),[false,false,false,true])
+  assert.ok(js('historicalCheck')(old)&&!js('historicalCheck')(running)&&!js('historicalCheck')(clean))
+  assert.match(context.historyStrip(clean),/Check in progress/)
+  assert.match(context.targetHistory(clean),/Drifted/)
+  const [pending,drifted]=rows(
+    {...check,run_id:'2',folder:'a',status:'running',folder_status:'running'},
+    {...check,run_id:'1',folder:'a',drift_detected:true})
+  assert.ok(drifted.attention&&!pending.attention)
+  const [,stuck]=rows(
+    {...check,run_id:'2',folder:'a',drift_detected:false},
+    {...check,run_id:'1',folder:'a',status:'infrastructure_error',folder_status:'infrastructure_error',reconciliation:'Do not resubmit.'})
+  assert.ok(stuck.attention)
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+})
+
+test('a skipped or running check keeps the current drift finding until one settles',()=>{
+  Object.assign(context,{view:'drift',isDrift:()=>true})
+  const check={action:'drift',folder:'a',status:'succeeded',folder_status:'succeeded'}
+  const found={...check,run_id:'1',drift_detected:true}
+  const skip={...check,run_id:'3',status:'failed',folder_status:undefined,skipped:'target_busy',busy_folder:'a',busy_run:'owner'}
+  const active={...check,run_id:'2',status:'running',folder_status:'running'}
+  for(const newer of [[skip],[active],[skip,active],[active,skip]]){
+    const list=rows(...newer,found),drifted=list.at(-1)
+    assert.equal(js('latestDrift')(list[0]),drifted)
+    assert.ok(drifted.attention&&!js('historicalCheck')(drifted))
+    assert.match(context.targetHistory(drifted),/Drifted/)
+  }
+  const [skipped,drifted]=rows(skip,found)
+  assert.match(context.historyStrip(drifted),/Skipped check/)
+  assert.doesNotMatch(js('pair')(skipped),/Unknown|Drifted/)
+  assert.match(context.evidence(skipped),/Nothing ran or was queued.*owner/s)
+  const [clean,old]=rows({...check,run_id:'4',drift_detected:false},skip,found).filter(r=>!r.skipped)
+  assert.ok(!clean.attention&&!old.attention&&js('historicalCheck')(old))
+  const [only]=rows(skip)
+  assert.ok(js('latestDrift')(only)===only&&only.attention)
+  const [failed,before]=rows({...check,run_id:'5',status:'failed',folder_status:'failed'},found)
+  assert.ok(failed.attention&&!before.attention)
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+})
+
+test('missing evidence is never shown as zero or as healthy',()=>{
+  const plain=r=>context.result(r).replace(/<[^>]+>/g,'')
+  const preview={folder:'a',folder_status:'succeeded',stack_status:'AVAILABLE'}
+  const [empty,same,dynamic,imported]=rows(
+    {...preview,changes:[],no_change:false},{...preview,changes:[],no_change:true,stack_status:'UNCHANGED'},
+    {...preview,changes:[{Action:'Dynamic',LogicalResourceId:'X'}]},
+    {...preview,changes:[{Action:'Import',LogicalResourceId:'X'}]})
+  assert.equal(plain(empty),'No resource changes listed')
+  assert.match(context.evidence(empty),/can still change other parts/)
+  assert.doesNotMatch(context.evidence(empty),/No matching resources|reported no changes/)
+  assert.equal(plain(same),'No changes')
+  assert.equal(plain(dynamic),'1 other change, effect unknown')
+  assert.match(context.evidence(dynamic),/did not determine the effect of 1 change/)
+  assert.equal(plain(imported),'1 other change')
+  assert.deepEqual([dynamic.attention,imported.attention],[true,false])
+  for(const state of ['REVIEW_IN_PROGRESS','DELETE_IN_PROGRESS','NOT_FOUND']){
+    const [r]=rows({...preview,action:'plan_destroy',stack_status:state,before:{StackStatus:state},resources:[]})
+    assert.equal(plain(r),state+' · inventory not read')
+    assert.match(context.evidence(r),/Not read/)
+    assert.doesNotMatch(context.evidence(r),/0 listed/)
+  }
+  const [read]=rows({...preview,action:'plan_destroy',before:{StackStatus:'CREATE_COMPLETE'},resources:[]})
+  assert.equal(plain(read),'0 listed')
+  const report={action:'report',folder:'a',folder_status:'succeeded'}
+  const [bad,good]=rows({...report,stack_status:'ROLLBACK_FAILED'},{...report,stack_status:'UPDATE_COMPLETE'})
+  assert.match(context.result(bad),/class="risk".*ROLLBACK_FAILED/)
+  assert.doesNotMatch(context.result(good)+js('pair')(good),/risk/)
+  assert.deepEqual([bad.attention,good.attention],[true,false])
+  assert.match(js('pair')(bad),/class="risk".*ROLLBACK_FAILED/)
+  assert.match(context.evidence(bad),/banner warn.*Report · Completed · ROLLBACK_FAILED/s)
+  const [mixed]=rows({...report,status:'failed',stack_status:'ROLLBACK_FAILED'})
+  assert.match(context.result(mixed),/class="risk".*ROLLBACK_FAILED.*Overall run failed/)
+})
+
+test('automatic previews, skips and unmerged applies are labelled safely',()=>{
+  const [skip,busy,plan]=rows(
+    {run_id:'3',pipeline:undefined,folder:'',pr_number:7,skipped:'no_match',trigger_event:'synchronize'},
+    {run_id:'2',folder:'a',status:'failed',skipped:'target_busy',busy_folder:'<a>',busy_run:'owner'},
+    {run_id:'1',folder:'b',folder_status:'succeeded',trigger_event:'opened',step_index:1,step_count:2,
+      changes:[{Action:'Add',LogicalResourceId:'New'}],
+      unmerged:{pr_number:5,applied_at:1,state:'open'}})
+  assert.equal(skip.target,'PR #7')
+  assert.match(context.result(skip),/No registered folder/)
+  assert.ok(!skip.attention)
+  assert.match(context.evidence(busy),/Nothing ran or was queued.*&lt;a&gt;.*owner/s)
+  // A skipped preview ran nothing, so it is neither failed nor unknown.
+  assert.deepEqual([busy.execution,busy.failed,busy.attention,busy.overall],['Skipped',false,true,''])
+  const several=rows(...['a','b'].map(folder=>({run_id:'4',folder,folder_key:'.'+folder,status:'failed',skipped:'target_busy'})))
+  for(const r of several)assert.deepEqual([r.execution,r.failed,r.overall],['Skipped',false,''])
+  assert.equal(context.detailFor(several,'4').execution,'Skipped')
+  const [held]=rows({run_id:'5',folder:'a',status:'infrastructure_error',skipped:'target_busy',reconciliation:'Do not resubmit.'})
+  assert.equal(held.execution,'Unresolved')
+  assert.match(context.unmerged(plan),/href="https:\/\/github.com\/org\/repo\/pull\/5".*open and not merged/s)
+  assert.match(context.unmerged({...plan,action:'plan_destroy'}),/even after it is merged/)
+  assert.match(context.unmerged({...plan,unmerged:{pr_number:5,applied_at:1,state:'unknown'}}),/unknown merge status/)
+  assert.equal(context.unmerged({...plan,unmerged:{pr_number:'<x>'}}),'')
+  assert.ok(plan.attention)
+  assert.equal(js('stepLabel')(plan),' · step 1 of 2')
+  for(const event of ['constructor','toString'])assert.doesNotMatch(context.record(rows({trigger_event:event})[0]),/native code/)
 })
 
 test('one Help control serves the hosted guide and local journal',()=>{

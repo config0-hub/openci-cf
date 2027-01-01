@@ -4,14 +4,14 @@ const ico=(name,size=16)=>`<svg width="${size}" height="${size}" aria-hidden="tr
 const logo=p=>`<span class="native ${p}">${ico(p,30)}</span><span class="product-name">${products[p]}<small>openci-${p}</small></span>`
 const brand=()=>`<div class="brand"><img src="/fox.svg" alt="" width="48" height="48">OpenCI</div>`
 const rowIcon=r=>`<span class="type-icon ${r.drift?'dr':'pl'}">${ico(r.drift?'radar':'file-diff',19)}</span>`
-const direction={Completed:'done',Failed:'bad',Unresolved:'warn','In progress':'busy',Ready:'done',Planned:'done',Abandoned:'neutral',Superseded:'neutral',Unknown:'neutral',Clean:'ok',Drifted:'warn'}
-const warningLabel=r=>r.risk?(r.totals[2]?r.totals[2]+' removal'+(r.totals[2]===1?'':'s'):r.resources?'Destroy plan':'Replacement risk'):''
+const direction={Completed:'done',Failed:'bad',Unresolved:'warn','In progress':'busy',Ready:'done',Planned:'done',Abandoned:'neutral',Superseded:'neutral',Skipped:'neutral',Unknown:'neutral',Clean:'ok',Drifted:'warn'}
+const warningLabel=r=>!r.risk?'':r.resources?'Destroy plan':r.risks.map(([name,n])=>plural(n,name)).join(', ')
 // The registry is newest first. List sorting and filters must never redefine recency.
-const latestDrift=r=>checks.get(r.i)?.[0]
+const latestDrift=r=>currentCheck(checks.get(r.i))
 const latestRun=r=>targets.get(r.i)[0]
-const historicalCheck=r=>r.drift&&!!latestDrift(r)&&r!==latestDrift(r)
+const historicalCheck=r=>r.drift&&!!latestDrift(r)&&r.index>latestDrift(r).index
 const runDate=r=>formatDay(r.time)+', '+clock(r.time).slice(0,5)+' UTC'
-const findingLabel=r=>r.finding||warningLabel(r)
+const findingLabel=r=>r.drift&&(r.running||r.execution==='Skipped')?'':r.finding||warningLabel(r)
 function finding(r){
   return r.drift?status(r.finding):`<span class="status warn"><span class="sig">${ico('triangle-alert',17)}</span>${warningLabel(r)}</span>`
 }
@@ -54,7 +54,7 @@ function mast(){
   themeButton()
 }
 const filters={
- runs:[['all','All runs',()=>true],['attention','Needs attention',r=>r.attention],['risk','Risky plans',r=>r.risk],['failed','Failed',r=>r.failed],['busy','In progress',r=>r.running]],
+ runs:[['all','All runs',()=>true],['attention','Needs attention',r=>r.attention],['risk','Destructive',r=>r.risk],['failed','Failed',r=>r.failed],['busy','In progress',r=>r.running]],
  drift:[['all','All targets',()=>true],...['Drifted','Unknown','Clean'].map(key=>[key.toLowerCase(),key,r=>r.finding===key])]
 }
 const values=key=>[...new Set(rows.filter(r=>!isDrift()||r===latestDrift(r)).map(r=>r[key]).filter(Boolean))].sort()
@@ -139,11 +139,11 @@ function scopeRows(){
   return base.filter(r=>{
     if(['repo','region','execution','verb'].some(k=>state[k]&&r[k]!==state[k]))return false
     if(state.when&&snapshot-r.time>({'Last hour':1,'Last 24 hours':24,'Last 3 days':72}[state.when]*36e5))return false
-    const text=[r.id,r.sha,r.repo,r.actor,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.finding,r.risk?'risky':'',r.stack_id||r.arn,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline].join(' ').toLowerCase()
+    const text=[r.id,r.sha,r.repo,r.actor,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.finding,r.risk?'risky':'',r.stack_id||r.arn,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline,triggers[r.trigger_event]].join(' ').toLowerCase()
     return terms.every(q=>text.includes(q))
   })
 }
-const quickTitles={attention:'Failed or unresolved runs, risky plans, detected or unknown drift',risk:'Plans with destructive changes',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
+const quickTitles={attention:'Failed or unresolved runs, destructive or unclear previews, reports of troubled stacks, unmerged applies, current drift findings',risk:'Previews with removals, replacements or a stack deletion',unknown:'No conclusive drift evidence',clean:'A successful check explicitly reported no differences'}
 function results(){
   document.querySelectorAll('[data-order]').forEach(el=>el.value=state.sort+(state.asc?'-asc':'-desc'))
   const base=scopeRows(), options=filters[view], drift=isDrift()
@@ -173,32 +173,43 @@ function results(){
   for(const k of ['group','sort','goto','page'])if(focus?.[k])document.querySelector(`[data-${k}="${focus[k]}"]:not(:disabled)`)?.focus({preventScroll:true})
 }
 const overallStatus=r=>r.overall?`<small class="${direction[executionNames[r.status]]}">${r.overall}</small>`:''
+const troubledStatus=r=>`<span class="risk">${ico('triangle-alert',15)}${esc(r.stack_status)}</span>`
 function result(r){
   if(r.reconciliation)return '<span class="risk">Do not resubmit</span>'
+  if(Object.hasOwn(skips,r.skipped))return `<span class="muted">${skips[r.skipped]}</span>`
+  if(r.drift&&r.running)return '<span class="muted">In progress</span>'
   if(r.execution==='Submitted')return '<span class="muted">Awaiting verified result</span>'
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
   if(r.verifiedStack)return `<span>${esc(r.verifiedStack).replaceAll('_','_<wbr>')}</span>`
   if(r.execution==='Failed')return '<span class="bad">Failed</span>'
   if(r.execution==='In progress')return '<span class="muted">In progress</span>'
-  if(r.action==='report'&&r.overall)return `<span>${esc(r.stack_status||'No evidence')} ${overallStatus(r)}</span>`
+  if(r.action==='report'&&r.overall)return `<span>${troubled(r)?troubledStatus(r):esc(r.stack_status||'No evidence')} ${overallStatus(r)}</span>`
   if(r.request_only)return 'Request only'
   const value=stackResult(r)
   return r.overall?`<div>${value}${overallStatus(r)}</div>`:value
 }
 function stackResult(r){
+  if(unread(r)){
+    const before=r.before.StackStatus
+    return (r.stack_status||before)===before?`${esc(before)} · inventory not read`:esc(r.stack_status)
+  }
   if(r.resources)return `${r.resources.length} listed`
   if(r.no_change===true)return 'No changes'
+  if(troubled(r))return troubledStatus(r)
+  if(r.preview&&r.changes?.length===0&&(r.stack_status||'AVAILABLE')==='AVAILABLE')return 'No resource changes listed'
   if(!r.changes?.length)return esc(r.stack_status||r.operation||'No evidence')
-  if(!r.totals.some(Boolean))return 'Review changes'
+  const vague=unclear(r)?', effect unknown'+(r.others>1?' for '+unclear(r):''):''
+  if(!r.totals.some(Boolean))return plural(r.others,'other change')+vague
   const warning=warningLabel(r)
   const counts=r.totals.map((n,i)=>`<span class="op o${i} ${n?'':'zero'}" title="${operationNames[i]} ${n}" aria-label="${operationNames[i]} ${n}">${['+','~','−'][i]}${n}</span>`).join('')
-  return `<div class="numbers">${counts}${warning?`<span class="risk">${ico('triangle-alert',15)}${warning}</span>`:''}</div>`
+  const others=r.others?`<span>${plural(r.others,'other change')}${vague}</span>`:''
+  return `<div class="numbers">${counts}${others}${warning?`<span class="risk">${ico('triangle-alert',15)}${warning}</span>`:''}</div>`
 }
 function historyStrip(r){
   return `<div class="strip" role="group" aria-label="Checks, oldest to newest">${checks.get(r.i).slice(0,4).reverse().map(t=>{
-    const label=`${t===r?'Latest drift check':'Historical check'} · ${runDate(t)} · ${t.finding} · ${t.execution}`
-    return `<a href="${url(t.short)}" data-check="${t.short}" ${t===r?'aria-current="true"':''} class="${direction[t.finding]}" title="${label}" aria-label="${label}">${ico(t.finding==='Clean'?'check':t.finding==='Drifted'?'triangle-alert':'circle-question-mark',14)}</a>`
+    const label=`${t===r?'Latest drift check':t.running?'Check in progress':t.execution==='Skipped'?'Skipped check':'Historical check'} · ${runDate(t)} · ${findingLabel(t)?t.finding+' · ':''}${t.execution}`
+    return `<a href="${url(t.short)}" data-check="${t.short}" ${t===r?'aria-current="true"':''} class="${direction[t.finding]}" title="${label}" aria-label="${label}">${ico(t.running?'loader-circle':t.finding==='Clean'?'check':t.finding==='Drifted'?'triangle-alert':'circle-question-mark',14)}</a>`
   }).join('')}</div>`
 }
 function runLink(r,label){

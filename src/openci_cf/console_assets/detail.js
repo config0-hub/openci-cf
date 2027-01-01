@@ -2,7 +2,7 @@ const fact=(name,value)=>value?`<div><dt>${name}</dt><dd>${value}</dd></div>`:''
 const coded=(name,value)=>value?fact(name,`<code>${esc(value)}</code>${copy(value,name)}`):''
 const pair=(r,showOverall=r.preview)=>r.verifiedStack
   ? `<span>Stack · ${esc(r.verifiedStack)}</span>`+overallStatus(r)
-  : (findingLabel(r)?finding(r):'')+status(r.execution)+(showOverall?overallStatus(r):'')
+  : (troubled(r)?troubledStatus(r):findingLabel(r)?finding(r):'')+status(r.execution)+(showOverall?overallStatus(r):'')
 function newerLinks(r){
   const newer=[...new Set([latestDrift(r),latestRun(r)])].filter(t=>t&&t.index<r.index)
   if(!newer.length)return ''
@@ -32,7 +32,10 @@ function detail(r,pane='evidence'){
     ${r.sha?fact('Commit',`<code title="${esc(r.sha)}">${esc(r.sha.slice(0,8))}</code>${copy(r.sha,'commit SHA')}`):''}
     ${r.account?fact('AWS account',esc(r.account)):''}
     ${r.region?fact('Region',esc(r.region)):''}
+    ${r.pipeline?fact('Pipeline',esc(r.pipeline)+stepLabel(r)):''}
+    ${Object.hasOwn(triggers,r.trigger_event)?fact('Started by',triggers[r.trigger_event]):''}
    </dl>
+   ${unmerged(r)}
    ${r.folders?folderLinks(r):`<div class="detailgrid">
     <section class="panel review"><div class="panes" role="group" aria-label="Run information">
       <button data-pane="evidence">${r.drift?'Drift evidence':r.changes?'Change set':r.resources?'Inventory':'Evidence'}</button>
@@ -45,10 +48,20 @@ function detail(r,pane='evidence'){
   </article>`
   if(!r.folders)showPane(pane)
 }
+const stepLabel=r=>r.step_index?` · step ${r.step_index}${r.step_count?' of '+r.step_count:''}`:''
+function unmerged(r){
+  const u=r.unmerged
+  if(!u||!Number.isSafeInteger(u.pr_number))return ''
+  const state={open:'open and not merged',closed:'closed without merging'}[u.state]
+  const destroy=['plan_destroy','destroy'].includes(r.action)
+  return `<div class="banner warn advisory">${ico('triangle-alert',20)}<div><h2>Another pull request last applied to this stack</h2>
+    <p>${sourceLink({repo:r.repo,pr:u.pr_number})} ${state?'was '+state:'has an unknown merge status'} when checked. Applied ${runDate({time:u.applied_at*1000})}.
+    ${destroy?'A confirmed destroy can delete its resources, even after it is merged.':'If this branch lacks those changes, applying it can remove or revert them.'} This notice changes no approval or lock.</p></div></div>`
+}
 function folderLinks(r){
   return `<section class="panel review folders"><div class="sectionhead"><h2>Choose a folder</h2></div>
     ${r.folders.map(t=>`<a class="newer-link" href="${url(t.short)}">
-      <strong>${esc(t.folder)}</strong><span class="outcomes">${pair(t)}</span>
+      <strong>${t.step_index?'Step '+t.step_index+' · ':''}${esc(t.folder)}</strong><span class="outcomes">${pair(t)}</span>
       <span class="jump">View folder ${ico('arrow-right',15)}</span>
     </a>`).join('')}</section>`
 }
@@ -73,7 +86,7 @@ function nextStep(r){
 }
 function record(r){
   return `<dl class="record">${coded('Run ID',r.id)}${coded('Run status',r.status)}${coded('Folder status',r.folder_status)}
-  ${coded('Engine ID',r.execution_id)}${coded('Pinned commit',r.sha)}${coded('Requested by',r.actor)}${coded('Pipeline',r.pipeline)}
+  ${coded('Engine ID',r.execution_id)}${coded('Pinned commit',r.sha)}${coded(r.request_only===false?'Confirmed by':r.trigger_event?'Pushed or opened by':'Requested by',r.actor)}${coded('Requested by',r.requester)}${coded('Pipeline',r.pipeline)}
   ${nativeFacts(r)}${fact('Started',runDate(r))}</dl>`
 }
 function nativeFacts(r){
@@ -105,6 +118,10 @@ function evidence(r){
       If the result is missing, collect again with the same ID when it arrives.
       Do not resubmit or clear locks while the outcome is uncertain. Have an operator reconcile stack events and status
       for the recorded ARN and verify all work, including rollback, has stopped.`
+  }else if(Object.hasOwn(skips,r.skipped)){
+    label=skips[r.skipped]
+    explanation=r.skipped==='no_match'?'The pull request changes no registered folder that can be previewed. No stack was read or changed.':
+      `Nothing ran or was queued. ${esc(r.busy_folder||'The target')} was held by run <code>${esc(r.busy_run||'')}</code>. Check that run, then follow the reply on GitHub.`
   }else if(r.drift){
     label={Clean:'No drift detected',Unknown:'Drift unknown',Drifted:'Drift detected'}[r.finding]
     if(historicalCheck(r))label+=' on '+formatDay(r.time)
@@ -112,29 +129,70 @@ function evidence(r){
     explanation=r.finding==='Unknown'?'The check has no conclusive result.':'CloudFormation reports stack drift only. Property differences are unavailable.'
   }else if(r.request_only){
     explanation='An approval request does not execute a change.'
+  }else if(unread(r)){
+    explanation=`No inventory was read. The stack status was ${esc(r.before.StackStatus)}.`
   }else if(r.resources){
     explanation='The inventory cannot predict which resources a deletion will retain.'
   }else if(r.risk){
+    label+=' · '+warningLabel(r)
     explanation='Check replacements, removals and deletion policies before requesting a change.'
     kind='warn'
+  }else if(troubled(r)){
+    label+=' · '+esc(r.stack_status)
+    explanation='The report finished, but the stack is not in a completed create, update or import state. Check its events in CloudFormation.'
+    kind='warn'
   }else if(r.no_change===true)explanation='The preview reported no changes.'
+  else if(r.preview&&r.changes?.length===0)explanation='The change set lists no resource changes. It can still change other parts of the stack, such as outputs.'
   else if(!r.changes&&!r.stack_status)explanation='No stack result recorded.'
   if(r.preview&&r.overall&&!r.reconciliation)explanation=r.overall+' This preview cannot authorize a change. '+explanation
+  if(unclear(r)){
+    explanation+=` CloudFormation did not determine the effect of ${plural(unclear(r),'change')}.`
+    if(r.preview)kind='warn'
+  }
+  if(nestedStacks(r))explanation+=' Changes inside nested stacks are not shown or counted.'
   if(r.verifiedStack){
     label=r.overall
     explanation=['Verified stack status · '+esc(r.verifiedStack)+'.',checkpointNote(r),explanation].filter(Boolean).join(' ')
   }
   if(r.failed)kind='bad'
-  const banner=`<div class="banner ${kind}">${ico(r.failed?'circle-alert':r.risk?'triangle-alert':'info',20)}<div><h2>${label}</h2><p>${explanation}</p></div></div>`
-  const items=r.changes||r.resources
-  const body=items?`<div class="summary"><h2>${r.resources?'Inventory':esc(r.operation||'')+' change set'}</h2><div>${r.resources?items.length+' listed':operationNames.map((op,n)=>`<span>${op} <b class="op o${n}">${r.totals[n]}</b></span>`).join('')}</div></div>
-    <div class="operations">${items.map(operation).join('')}</div>`:''
+  const banner=`<div class="banner ${kind}">${ico(r.failed?'circle-alert':r.risk||kind==='warn'?'triangle-alert':'info',20)}<div><h2>${label}</h2><p>${explanation}</p></div></div>`
+  const items=r.changes?[...r.changes].sort((a,b)=>severity(a)-severity(b)):r.resources
+  const body=items?`<div class="summary"><h2>${r.resources?'Inventory':esc(r.operation||'')+' change set'}</h2><div>${r.resources?unread(r)?'Not read':items.length+' listed':operationNames.map((op,n)=>`<span>${op} <b class="op o${n}">${r.totals[n]}</b></span>`).join('')+(r.others?`<span>Other <b class="op">${r.others}</b></span>`:'')}</div></div>
+    ${items.length>1?finder(r):''}
+    <div class="operations" id="operations">${matching(r,items).map(operation).join('')||(items.length?noMatch:'')}</div>`:''
   return `<div class="evidence">${banner}${body}<dl class="nativefacts">${nativeFacts(r)}</dl></div>`
+}
+const nestedStacks=r=>r.changes?.some(c=>c.ResourceType==='AWS::CloudFormation::Stack')
+const severity=c=>{
+  const rank=effects.indexOf(effect(c))
+  return rank<0?{Modify:3,Add:4}[c.Action]??5:rank
+}
+// The choice belongs to one run and survives a refresh.
+const find={run:'',query:'',risky:false}
+const noMatch='<p class="muted">No matching resources.</p>'
+function matching(r,items){
+  if(find.run!==r.short)return items
+  const terms=find.query.trim().toLowerCase().split(/\s+/)
+  return items.filter(c=>(!find.risky||effect(c))&&terms.every(t=>
+    [c.LogicalResourceId,c.ResourceType,c.Action,effect(c),c.PolicyAction,c.ResourceStatus].join(' ').toLowerCase().includes(t)))
+}
+function finder(r){
+  if(find.run!==r.short)Object.assign(find,{run:r.short,query:'',risky:false})
+  return `<div class="finder"><div class="search">${ico('search',16)}<input type="search" id="resource-search" aria-label="Search resources" autocomplete="off" spellcheck="false" placeholder="Search resources" value="${esc(find.query)}"></div>
+    ${r.risks.length?`<button class="btn" data-risky aria-pressed="${find.risky}">${ico('triangle-alert',15)}Removals and replacements</button>`:''}<span id="found" role="status"></span></div>`
+}
+function findResources(patch){
+  Object.assign(find,patch)
+  const items=current.changes?[...current.changes].sort((a,b)=>severity(a)-severity(b)):current.resources
+  const shown=matching(current,items)
+  $('#operations').innerHTML=shown.map(operation).join('')||noMatch
+  $('#found').textContent=shown.length===items.length?'':shown.length+' of '+items.length
+  $('[data-risky]')?.setAttribute('aria-pressed',String(find.risky))
 }
 function operation(item){
   const index=operationNames.indexOf(item.Action)
-  const details=[item.Replacement&&'Replacement '+item.Replacement,item.PolicyAction,item.Scope?.join(', '),item.ResourceStatus].filter(Boolean)
-  return `<div>${item.Action?`<span class="opname o${index}">${ico(['plus','refresh-cw','minus'][index]||'info',14)}${esc(item.Action)}</span>`:''}
+  const details=[effect(item)&&item.Action==='Modify'?effect(item)==='replacement'?'Replaced':'May be replaced':'',item.Replacement&&'Replacement '+item.Replacement,item.PolicyAction&&'Policy '+item.PolicyAction,item.Scope?.join(', '),item.ResourceStatus].filter(Boolean)
+  return `<div${effect(item)?' class="risky"':''}>${item.Action?`<span class="opname o${index}">${ico(['plus','refresh-cw','minus'][index]||'info',14)}${esc(item.Action)}</span>`:''}
     <code>${esc(item.LogicalResourceId||'')}</code><code class="muted">${esc(item.ResourceType||'')}</code>
     ${details.length?`<p>${esc(details.join(' · '))}</p>`:''}</div>`
 }
@@ -143,6 +201,7 @@ function openHelp(showKeys=false){
   const body=local?keys:`
     <p>Post one command per comment on the open PR. Replace FOLDER with the target path.</p>
     <code class="snippet">cf plan FOLDER<br>cf report FOLDER<br>cf drift FOLDER</code>
+    <p>If the registration turns on automatic previews, opening a PR or pushing to it previews the changed folders. A preview never applies or destroys anything.</p>
     <p>Planning can create a change set. Review the stack, account, commit, removals and replacements.</p>
     <p>Apply and destroy each need their own current PR preview, any required approval for the latest commit, an authorized request and separate confirmation. Follow the bot’s reply on GitHub. Never paste a confirmation here.</p>
     <details${showKeys?' open':''}><summary${showKeys?' autofocus':''}>Keyboard shortcuts${ico('chevron-down')}</summary>

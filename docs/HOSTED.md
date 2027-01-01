@@ -5,7 +5,8 @@ target account. It needs an existing aws-execution-engine installation. Keep one
 for a stack. The service, local CLI and Config0 native publisher have independent journals.
 
 The HTTP API accepts signed read requests. GitHub issue comments on open PRs drive
-review and confirmation. Both create DynamoDB run records and start a Standard Step
+review and confirmation. Opening or pushing to a PR can also start a preview when
+[enabled](#automatic-previews). All of them create DynamoDB run records and start a Standard Step
 Functions execution. A Lambda controller dispatches one engine job per selected folder.
 Only IDs, folder names and control information pass through Step Functions. The
 controller reloads registration, state and pinned inputs in new invocations. It never
@@ -138,7 +139,8 @@ before deployment. Use a dedicated test account first.
    TLS verification and the same HMAC secret. List allowed commenting accounts
    in `operators`. Each must currently have write access. Use a private repository
    with trusted contributors. The current PR must target `base` in this repo,
-   with its head in the same repo. With the default `require_approval: true`,
+   with its head in the same repo. For [automatic previews](#automatic-previews), which
+   are off by default, also select the pull request event. With the default `require_approval: true`,
    a configured reviewer other than the PR author must have an effective approval
    on this head. A subsequent dismissal or request for changes by that reviewer
    invalidates it. The service checks at intent creation, confirmation and after grace.
@@ -245,11 +247,181 @@ Check the source run, commit, account, Region and recorded stack ARN for the
 selected step before confirming. Apply intents count removals, replacements
 and conditional replacements reported in the change set. Review the full
 changes and deletion policies. An authorized update can remove resources
-even with destroy disabled. Destroy intents show inventory size, which cannot
-predict how many resources AWS will delete or retain. After drift or a failed
+even with destroy disabled. Destroy intents show inventory size, or the stack status
+if no inventory was read. Neither predicts how many resources AWS will delete or
+retain. After drift or a failed
 check, investigate and review a fresh preview. Drift does not invalidate a plan
 or perform repairs. An authorized operator can be automation. PR approval
 covers the head and can predate the preview.
+
+## Automatic previews
+
+Automatic previews are off. To turn them on, set `"auto_preview": true` at the top
+level of the registration secret. A missing setting or any other value means off. Then
+add **Pull requests** to the events of the existing webhook. Keep **Issue comments**, or
+commands stop working. No new IAM permission, GitHub token permission or stack
+parameter is needed.
+
+Opening a pull request or pushing to it then starts the same `cf plan` for every
+registered folder the pull request changes. It runs with the preview role and has the
+same checks as the command. It never requests, confirms, applies or destroys. A person
+still has to approve, request a change and confirm it.
+
+* **Who can start one.** The signed event must come from this repository and the account
+  that opened or pushed must be in `operators` and have write access. The pull request
+  must be open, target `base` and have its head in this repository. Forks and other
+  accounts get no preview. Drafts are previewed. Reopening, closing or editing a pull
+  request starts nothing.
+* **Which folders.** A registered folder counts when a file under `FOLDER/.openci_cf/`
+  was added, edited, renamed or removed. The hosted parser reads nothing else, so a
+  change elsewhere cannot alter the template. The whole pull request is compared, not
+  only the last push. A folder whose `config.yaml` is removed is named and not previewed.
+  Its stack stays as it is.
+* **A complete file list.** The service compares two fixed commits, the pull request's base
+  and head, so a push during the reads cannot mix two versions. Below 300 changed files,
+  the comparison must name each file once and match the pull request's file count. GitHub
+  compares at most 300 files, so from 300 the service compares the full Git trees of the
+  head and the merge base. The head, the base branch and its commit, and the file count
+  must be the same before and after. Otherwise nothing is previewed and nothing can be
+  applied from that run. The reply says why. Post `cf plan` for the folders. After a push
+  that moved the head, wait for the new commit's preview.
+* **Nothing to preview.** One comment says so and the run ends without reading a stack.
+  If a pipeline file changed, the comment gives its command. An automatic preview
+  covers folders. Request `cf plan pipeline NAME` before confirming pipeline steps.
+* **Busy target.** If another run holds a selected target, the whole preview is skipped.
+  Nothing is queued. The reply names the folder and the run that holds it. If that run is
+  active, post the command from the reply after it ends. If it ended and still holds the
+  lock, its outcome is unresolved. Have an operator check it, and do not resubmit.
+* **A newer commit.** Each commit gets its own preview. An event for an older push is
+  ignored, even if the newer push came in the same second. If GitHub still returns an older
+  pull request record at that moment, the run checks the head again before it previews
+  anything. A preview that ends after a newer push says it does not cover that commit. A
+  plan never carries over to a new head.
+* **Repeated deliveries.** The same signed event returns the original run. An event older
+  than ten minutes is refused, so a late redelivery needs a manual `cf plan`.
+* **Large changes.** More than 20 folders or more than 3000 changed files fail without a
+  preview. So do reads of the changed files that have not finished within four minutes,
+  including the last check of the pull request. From 300 changed files, a repository too
+  large for GitHub to list in
+  [one tree](https://docs.github.com/en/rest/git/trees#get-a-tree) fails as well. GitHub
+  lists up to 100,000 entries or 7 MB. Post `cf plan` for up to 20 folders at a time.
+
+An ignored event gets HTTP 200 with `{"ignored":true,"reason":"…"}` and no comment. Look
+at the webhook's recent deliveries in GitHub. The reasons are `pull_request_action`,
+`auto_preview_disabled`, `other_base_branch`, `pull_request_not_open` and
+`pull_request_head_changed`. A fork or an account that is not an operator gets 403.
+
+To stop, set `auto_preview` to `false`. New events are ignored at once, and a run that
+has not dispatched a folder's job fails its recheck. Removing the webhook event as well is
+optional.
+
+### Side effects to accept before enabling
+
+A CloudFormation preview writes to AWS. It creates a change set in the target account.
+A preview of a new stack also reserves its name and leaves it in `REVIEW_IN_PROGRESS`.
+Nothing cleans that up when the pull request closes.
+
+**Editing a new stack's template after its first preview blocks the next preview.** It
+fails with `Pending CREATE inputs changed` until the pending stack is resolved, because
+the service does not replace a saved CREATE review. With automatic previews the first
+preview happens as soon as the pull request opens. Teams that iterate on new stacks in
+open pull requests should leave automatic previews off or open the pull request when the
+template is ready. See [Recover a pending CREATE](#recover-a-pending-create).
+
+A preview of the same stack from another pull request replaces the earlier one as the
+current plan. The earlier pull request must preview again before it can apply. Automatic
+previews make this more frequent.
+
+If another system already plans on pull requests, such as a Config0 workflow or a script
+that posts `cf plan`, enable only one of them. Two callers create two runs for each
+commit and can find each other's target busy.
+
+## Read the result
+
+Each reply leads with the outcome, then the folders, the changes and the next step.
+Run, commit, stack and change set identifiers are under **Run details**.
+
+```text
+⚠️ Preview for 2 folders: 1 removal, 1 replacement, 2 additions
+Commit abc1234 · Requested by ci-service
+⚠️ service/a  1 removal, 1 replacement, 1 addition
+✅ service/b  1 addition
+```
+
+* Failed and unresolved folders come first, then removals and replacements, other
+  changes and unchanged folders. Pipeline folders keep their step numbers.
+* A removal takes the resource out of the stack. AWS deletes it unless its policy
+  retains it. A replacement creates a new resource
+  for the same logical ID. CloudFormation reports some replacements as conditional. The
+  reply says "may be replaced" and counts them separately.
+* `policy` is the policy action CloudFormation reported, such as `Retain`. `scope` names
+  the parts of the resource that change. CloudFormation does not give old and new values
+  here, so the reply has none. Changes inside nested stacks are not shown or counted,
+  and the reply says so.
+* "No changes" appears only when CloudFormation says so. An executable change set can list
+  no resource changes and still change something else, such as outputs. The reply says "no
+  resource changes listed" for it. For an action such as `Dynamic`, CloudFormation does not
+  know the change yet, so the reply counts it as "effect unknown".
+* A destroy preview lists the stack's resources. It is an inventory. It cannot tell which
+  ones AWS will delete or retain. For a stack in `REVIEW_IN_PROGRESS` or
+  `DELETE_IN_PROGRESS`, or one that no longer exists, the service reads no inventory. The
+  reply then gives the stack status instead of a count.
+* A stack report is marked as fine only after a completed create, update or import. Any
+  other status, including a completed rollback, gets a warning sign.
+* "Result unknown" is not zero changes and not a failure. An engine job may still be
+  running. Follow the reply and do not resubmit.
+* If one folder fails, the verified results of the others stay visible. None of them can
+  be changed until the whole preview succeeds.
+* If a setting blocks the apply or destroy, the reply names it and does not suggest the
+  command. The same checks still run on every request.
+* A drift reply gives a finding for each folder. A finished check is not a clean stack.
+* A preview too large for one comment is shortened. It keeps every folder's result and the
+  recovery steps, then adds the removals and replacements that fit as whole entries. It
+  counts the entries and stack identifiers it leaves out. A total such as "260 removals in
+  1 of 2 folders, 1 unknown" covers only the folders with a verified result. A shortened
+  preview cannot authorize a change.
+
+The short "accepted" comment is edited when the run ends. It says one of these:
+
+* **See the result comment.** The result was posted.
+* **The result was posted, but it is not a complete review.** The preview was too large for
+  one comment. It cannot authorize a change.
+* **The result comment could not be confirmed.** GitHub did not confirm the post, so the
+  result may or may not be visible. Check the registry. A visible preview cannot authorize a
+  change, even if it suggests one. Follow the notice. It gives the command for a new
+  preview, or says not to resubmit when the outcome is unresolved.
+
+The comment stays as it was if the edit fails, or if the registered repository or trigger
+changed during the run. The service never edits a comment in another repository. It also
+stays if the workflow is stopped from outside, because the finalizer has no GitHub access.
+Check the registry in these cases.
+
+### Last apply from an unmerged pull request
+
+After a verified apply, the service records which pull request made it. An apply of a
+preview with no changes keeps the earlier record. A later preview
+from a different pull request then shows a warning if the recorded one is not merged.
+Applying a branch that lacks those changes can remove or revert them. The warning
+appears in the preview, the console and the confirmation prompt, which checks again.
+
+It is advice. It changes no approval, gate, lock or confirmation. If GitHub cannot be
+read, the reply says the merge status is unknown. After the other pull request merges,
+update this branch and preview again. Merging does not protect anything from a destroy.
+The record starts with the first verified apply after the upgrade. Applies from the local
+CLI, from Config0 or finished by hand in AWS are not recorded.
+
+### Differences from OpenCI Terraform
+
+| Topic | OpenCI Terraform | OpenCI CloudFormation |
+| --- | --- | --- |
+| Change detail | Plan text. The console can show old and new values, with sensitive ones hidden. | Action, replacement, scope and policy action from the change set. No old and new values. |
+| Replacement | The plan says which resources are replaced. | Some replacements are conditional and counted separately. CloudFormation does not settle them before execution. |
+| Destroy preview | A saved destroy plan lists the deletions. | A resource inventory. It is not a prediction. |
+| Automatic preview | On by default for a new standalone repository. Creates a plan file. | Off unless enabled. Writes a change set and can reserve a new stack name. |
+| Changed folders | The nearest parent folder with a config. The root config selects every folder. | Registered folders with a change under their own `.openci_cf/` directory. |
+| Busy target | That folder is skipped and the others are planned. | The whole preview is skipped, including folders that are free. |
+| After an apply | Totals Terraform printed, and what finished or failed. | The verified stack status and ARN, plus the approved counts. No claim for each resource. |
+| Unmerged apply warning | Adds the earlier title and author when GitHub returns them. Also appears on report and drift. | Pull request number, state and date. Appears on previews and prompts only. |
 
 ## Config0-facing contract
 
@@ -277,13 +449,16 @@ of the openci-tf settings table. It does not supply an openci-tf add-on registra
   every answer. Absence means unknown. Run states are accepted, running,
   succeeded, failed and infrastructure_error. The latter three are terminal.
   Folder rows include sanitized plan or status evidence and the engine ID.
+  Preview comments no longer contain the plan as JSON. Read it from these rows.
   No openci-tf policy checks are synthesized.
 * For `gitops/pr_machine.py`, change the command prefix to `cf` in the openci-cf
   adapter. Match numeric `command_comment_id` exactly, with
   `notification_target.type=github_pr` and PR number. A destroy plan uses
   `action=plan_destroy`. Pipeline intents carry `pipeline_step`. Confirmation
   carries no such field and adds `pipeline`, `step_index`, `step_count` on
-  success. Parse the fenced JSON fields `intent_id`, `confirm_token`,
+  success. An automatic preview has no `command_comment_id`. It carries
+  `trigger_event` with `opened` or `synchronize`. In the confirmation prompt,
+  parse the fenced JSON fields `intent_id`, `confirm_token`,
   `expires_at`, `pipeline` and `step`. Confirm only after reading
   `intent#<token>/meta` and matching source run, action, PR, trigger, head,
   folder or checkpoint and pipeline digest. The digest is SHA-256 of compact
@@ -376,7 +551,7 @@ DELETE_COMPLETE. A failed CREATE preview may retain only recovery identity.
   and locks as above before splitting or retrying the request. A missing PR
   result notification does not undo an executed change.
   Check `notification_failed` and registry status. There is no S3 callback,
-  arbitrary artifact API, GitHub App installer, automatic discovery or live
+  arbitrary artifact API, GitHub App installer or live
   deployment verification in the offline suite.
 
 ### Recover a pending CREATE
