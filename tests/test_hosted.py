@@ -156,6 +156,10 @@ class Harness:
         self.stack = FakeStack()
         self.second = FakeStack("other")
         self.comments = []
+        self.edits = {}
+        self.files = []
+        self.pulls = {}
+        self.updated = datetime.now(timezone.utc)
         self.settings = json.loads(Path("infra/registration.example.json").read_text())
         self.settings.update(webhook_secret="s" * 32, enable_apply=True, external_id="external")
         self.target = self.settings["targets"][FOLDER]
@@ -213,13 +217,24 @@ class Harness:
         self.keys[token] = env
         return token
 
-    def github(self, path, body=None):
+    def github(self, path, body=None, method=None):
         if path.startswith("collaborators/"):
             return {"permission": "write"}
+        if path.startswith("pulls/7/files?"):
+            page = int(path.split("page=")[-1])
+            return self.files[(page - 1) * 50 : page * 50]
+        if path in self.pulls:
+            return self.pulls[path]
+        if path.startswith("issues/comments/"):
+            assert method == "PATCH"
+            self.edits[int(path.split("/")[-1])] = body["body"]
+            return {}
         if path == "pulls/7":
             repo = {"full_name": self.settings["repo"]}
             return {
                 "state": self.state,
+                "updated_at": self.updated.isoformat(),
+                "changed_files": len(self.files),
                 "head": {"sha": self.head, "repo": repo},
                 "base": {"ref": "main", "repo": repo},
                 "user": {"login": "author"},
@@ -234,8 +249,8 @@ class Harness:
             ]
         if path == "issues/7/comments":
             self.comments.append(body["body"])
-            return {}
-        assert path.startswith("contents/") and path.endswith("?ref=" + SHA)
+            return {"id": len(self.comments)}
+        assert path.startswith("contents/") and path.endswith(("?ref=" + SHA, "?ref=" + self.head))
         data = dict(self.data, stack_name="other") if path.startswith("contents/other/") else self.data
         blob = json.dumps(self.pipeline if "pipelines/" in path else data).encode()
         return {
@@ -373,10 +388,31 @@ class Harness:
                 },
             }
         ).encode()
+        return self.signed(raw, "issue_comment")
+
+    def push(self, action="synchronize", sender="ci-service", **pull):
+        """Sign an opened or pushed pull request event."""
+        repo = {"full_name": self.settings["repo"]}
+        data = {
+            "number": 7,
+            "updated_at": self.updated.isoformat(),
+            "head": {"sha": self.head, "repo": repo},
+            "base": {"ref": "main", "repo": repo},
+        }
+        event = {
+            "action": action,
+            "repository": repo,
+            "sender": {"login": sender},
+            "pull_request": {**data, **pull},
+        }
+        return self.signed(json.dumps(event).encode(), "pull_request")
+
+    @staticmethod
+    def signed(raw, kind):
         signature = hmac.digest(b"s" * 32, raw, "sha256").hex()
         return {
             "routeKey": "POST /webhook",
-            "headers": {"X-Hub-Signature-256": "sha256=" + signature, "X-GitHub-Event": "issue_comment"},
+            "headers": {"X-Hub-Signature-256": "sha256=" + signature, "X-GitHub-Event": kind},
             "isBase64Encoded": True,
             "body": base64.b64encode(raw).decode(),
         }
@@ -542,12 +578,12 @@ def test_oversized_review_fails_with_short_reply(host, monkeypatch, outcome):
             {
                 "ResourceChange": {
                     "Action": "Add",
-                    "LogicalResourceId": "Demo" + str(n),
+                    "LogicalResourceId": "D" * 230 + str(n),
                     "ResourceType": "AWS::S3::Bucket",
                     "Replacement": "False",
                 }
             }
-            for n in range(420)
+            for n in range(250)
         ]
         return page
 
@@ -1409,8 +1445,8 @@ def test_lost_confirmation_reply_preserves_checkpoint(host, monkeypatch):
     post = h.github
     start = len(h.comments)
 
-    def lost_response(path, body=None):
-        result = post(path, body)
+    def lost_response(path, body=None, *method):
+        result = post(path, body, *method)
         if body and "Checkpoint 1/2 complete" in body["body"]:
             assert h.db.get("run#" + h.run_id)["status"] == "succeeded"
             raise OSError("lost GitHub response")

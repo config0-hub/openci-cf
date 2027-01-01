@@ -15,7 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .engine import reconcile
 from .hosted.registry import folder_key
-from .hosted.workflow import RECONCILE, dispatch_possible
+from .hosted.report import RECONCILE, dispatch_possible
 
 STATIC = Path(__file__).with_name("console_assets")
 TYPES = {
@@ -31,10 +31,16 @@ def fields(source, names):
     return {k: source[k] for k in names.split() if isinstance(source.get(k), (str, int, Decimal))}
 
 
+def advice(row):
+    """Expose only the earlier PR's number, state and times."""
+    found = row.get("unmerged")
+    return {"unmerged": fields(found, "pr_number applied_at state checked_at")} if found else {}
+
+
 def evidence(row):
     # Plans can contain nested structures. Do not forward inputs, output values,
     # diagnostic messages, intent records or opaque engine payloads.
-    public = fields(row, "operation account region name stack_id change_set_id")
+    public = fields(row, "operation account region name stack_id change_set_id") | advice(row)
     plan = row.get("plan") or (row.get("approved") if row.get("action") in ("apply", "destroy") else {})
     if plan:
         public.update(fields(plan, "change_set_id"))
@@ -108,19 +114,24 @@ def hosted_history(table_name, trigger):
             continue
         base = fields(
             run,
-            "run_id repo_name action actor commit_hash ingress_source created_at updated_at status pipeline",
+            "run_id repo_name action actor commit_hash ingress_source created_at updated_at status pipeline "
+            "trigger_event requester skipped",
         )
+        busy = run.get("busy")
+        if busy:
+            base.update(skipped="target_busy", busy_folder=busy["folder"], busy_run=busy["run_id"])
         notification = run.get("notification_target", {})
         if notification.get("type") == "github_pr":
             base.update(fields(notification, "pr_number"))
         folders = run.get("selection", run.get("folders", []))
         if run["action"] in ("apply", "destroy"):
             base["request_only"] = "confirm" not in run
+            base.update(advice(run))
             # Requests have no jobs. Prepare saves the whole pipeline in execution
             # order (already reversed for destroy) before checking the selected step.
             checkpoint = run.get("checkpoint", {})
             if checkpoint:
-                base.update(fields(checkpoint, "pipeline"))
+                base.update(fields(checkpoint, "pipeline step_index step_count"))
                 folders = [
                     name for step, name in enumerate(folders, 1) if step == checkpoint["step_index"]
                 ]
@@ -131,6 +142,11 @@ def hosted_history(table_name, trigger):
             yield dict(base, folder="")
         for name in folders:
             target = dict(base, folder=name)
+            if run.get("selection") and run.get("pipeline") and "request_only" not in base:
+                # Selection keeps the order in which the steps can be confirmed.
+                target.update(
+                    step_index=run["selection"].index(name) + 1, step_count=len(run["selection"])
+                )
             if len(folders) > 1:
                 target["folder_key"] = folder_key(name).replace("folder#", ".")
             item = table.get_item(Key={"pk": key["pk"], "sk": folder_key(name)}, ConsistentRead=True)

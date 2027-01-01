@@ -11,18 +11,19 @@ Config0 platform adoption remains separate work.
 
 | openci-tf boundary at `9e128b2` | Hosted openci-cf counterpart |
 | --- | --- |
-| HTTP API and GitHub | API Gateway AWS_IAM `POST /runs` with explicit folders and three read actions. Signed PR comments use `cf`, a registered operator, pinned head and review checks. |
+| HTTP API and GitHub | API Gateway AWS_IAM `POST /runs` with explicit folders and three read actions. Signed PR comments use `cf`, a registered operator, pinned head and review checks. Signed opened and pushed PR events can preview changed registered folders when `auto_preview` is on. |
 | Repo settings and roles | One secret per deployment with trusted folder mappings, account role pair and external ID. ZIP Lambda infrastructure and sample target roles under `infra/`. No ECR copy or multi-repo installer. |
 | Registry and pipeline | Conditional DynamoDB writes, target locks, comment IDs, registry GSI and intent tokens. Standard Step Functions Map for concurrent previews. One ordered mutation per fresh whole-pipeline plan. |
 | Intent and execution | One-hour plan lifetime, ten-minute token and 15/60 second minimum grace. Role-bound engine dispatch via init-job for reads and direct CodeBuild machine for mutations. S3 polling with single-step verification. No wake callback. |
 | Reports and drift | Stack status, selected key names and native drift answer. No output values or raw logs in comments. |
+| Result comments | Outcome first, with counts and entries from the native change set. Warning when an unmerged PR last applied the stack. No property values. See [the differences](HOSTED.md#differences-from-openci-terraform). |
 
 ## Single-host CLI scope
 
 | openci-tf source or behavior | openci-cf equivalent and gap |
 | --- | --- |
 | `docs/INSTALL.md`, `install/config0_addon.py`, `infra/`, Docker Lambda image | Install the Python wheel. Use existing AWS credentials and optionally an existing engine. No bootstrap, Lambda image, role provisioning, console, ECR copy, account onboarding or uninstall service. |
-| `src/domain/config/`, folder discovery and repository bindings | Explicit files or folders, YAML or JSON, AWS account/region/name and a recorded ARN. No repo cloning, changed-folder discovery, private modules, SSM dotenv expansion or target alias registry. |
+| `src/domain/config/`, folder discovery and repository bindings | Explicit files or folders, YAML or JSON, AWS account/region/name and a recorded ARN. No repo cloning, changed-folder discovery in the CLI, private modules, SSM dotenv expansion or target alias registry. |
 | `tf plan`, plan artifacts under `src/domain/engine/` | `openci-cf plan FOLDER` validates the template, creates one AWS change set and saves a paginated resource review. The executable artifact lives at its AWS ARN. The plan lane requires writes. No Terraform binary plan, state backend or tfvars. |
 | `docs/APPLY.md`, `src/domain/intent/` | `apply RUN_ID`, then `apply confirm -`. Account allowlist, independent folder gates, single-use token, grace, current input digest, fresh AWS status and exact change-set check. No PR review lookup, plan-age TTL, branch-head service or identity separation between operator and approver. |
 | Destroy plan and confirmation | `plan --destroy FOLDER`, `destroy RUN_ID`, `destroy confirm -`. Stack snapshot and resource inventory checked again before DeleteStack. CloudFormation has no equivalent executable destroy change set here. An external change can race the final check. |

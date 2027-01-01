@@ -9,7 +9,7 @@ import time
 import boto3
 from botocore.exceptions import ClientError
 
-from ..cloudformation import require
+from ..cloudformation import Failure, require
 from .github import digest
 
 STATUS_RANK = {
@@ -25,6 +25,23 @@ STATUS_RANK = {
 
 class Conflict(Exception):
     pass
+
+
+class TargetBusy(Failure):
+    def __init__(self, owner):
+        super().__init__("Target busy")
+        self.owner = owner
+
+
+def target_taken(exc):
+    """Only the target's own condition failed. A closed run or another error is not a busy target."""
+    reasons = [item.get("Code") for item in exc.response.get("CancellationReasons", [])]
+    return (
+        exc.response["Error"]["Code"] == "TransactionCanceledException"
+        and len(reasons) == 2
+        and reasons[0] == "None"
+        and reasons[1] in ("ConditionalCheckFailed", "TransactionConflict")
+    )
 
 
 def folder_key(name):
@@ -137,9 +154,19 @@ class Registry:
     def lock(self, run, identity):
         pk = "stack#" + identity
         target = self.get(pk) or {"pk": pk, "sk": "meta"}
-        require("owner" not in target, "Target busy")
+        if "owner" in target:
+            raise TargetBusy(target["owner"])
         target.update(owner=run["run_id"])
-        self.put(target, lock_run=run)
+        try:
+            self.put(target, lock_run=run)
+        except ClientError as exc:
+            if not target_taken(exc):
+                raise
+            # Another run changed the target after the read. Report its holder, never retry.
+            owner = (self.get(pk) or {}).get("owner", run["run_id"])
+            if owner == run["run_id"]:
+                raise
+            raise TargetBusy(owner) from None
         return target
 
     def owned(self, run, identity):

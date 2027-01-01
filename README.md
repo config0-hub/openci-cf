@@ -65,14 +65,20 @@ Local report and drift results go to stdout and have no journal history.
 2. In hosted **Drift**, check the latest result per repository and folder.
    Select an earlier tile, then follow the latest check link. **Target history**
    includes older checks beyond the four tiles. A successful run alone cannot
-   prove clean drift. Missing or failed checks stay unknown. Stack drift does
-   not provide property diffs.
+   prove clean drift. Missing or failed checks stay unknown. A skipped or running
+   check does not replace the last finding. Stack drift does not provide property diffs.
 3. Choose **Refresh** to reload current status. Each refresh queries all index
    pages newest first and consistently rereads the run and folder rows. Large
    histories take more reads. A new run can take time to appear in the index.
    A PR number opens GitHub. Requests, reviews and confirmations stay there.
 4. Use / to search, arrow keys to move between runs, Enter to open, Escape to
    return and ? for shortcuts. On narrow screens use **Filters** for sorting.
+
+**Destructive** lists previews with removals, replacements or a stack deletion. In an
+open preview, search its resources or choose **Removals and replacements**. A banner
+appears when an unmerged pull request last applied the stack. Skipped automatic previews
+say why. Counts come from the recorded change set, so an unknown result is never shown as
+zero changes.
 
 The [offline design preview](docs/console-preview/README.md) uses simulated
 examples. The installed console reads only the selected registry or journal.

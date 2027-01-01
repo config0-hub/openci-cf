@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import re
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 from urllib.parse import quote
 
 import yaml
@@ -13,6 +13,7 @@ from .. import config
 from ..cloudformation import Failure, require
 
 COMMENT_LIMIT = 60000
+READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
 
 
 class ClosedPullRequest(Failure):
@@ -80,13 +81,15 @@ class GitHub:
     def __init__(self, settings):
         self.settings = settings
         self.repo = settings["repo"]
+        self.states = {}
         require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo), "Invalid registration")
 
-    def request(self, suffix, body=None):
+    def request(self, suffix, body=None, method=None):
+        method = method or ("GET" if body is None else "POST")
         conn = HTTPSConnection("api.github.com", timeout=8)
         try:
             conn.request(
-                "GET" if body is None else "POST",
+                method,
                 f"/repos/{self.repo}/{suffix}",
                 None if body is None else json.dumps(body).encode(),
                 {
@@ -96,12 +99,13 @@ class GitHub:
                 },
             )
             response = conn.getresponse()
-            require(response.status == (200 if body is None else 201), "GitHub request failed")
-            return json.loads(response.read(2**20))
+            require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
+            # A page of changed files includes their patches. Lists beyond this size fail to parse.
+            return json.loads(response.read(2**24))
         finally:
             conn.close()
 
-    def head(self, pr, actor, approval=False):
+    def pull(self, pr, actor):
         require(actor in self.settings["operators"], "Unauthorized operator")
         permission = self.request(f"collaborators/{quote(actor, safe='')}/permission")
         require(permission["permission"] in ("admin", "write", "maintain"), "Write access required")
@@ -115,8 +119,12 @@ class GitHub:
             and pull["base"]["ref"] == self.settings["base"],
             "Untrusted PR",
         )
+        require(re.fullmatch("[0-9a-f]{40}", pull["head"]["sha"]), "Invalid commit")
+        return pull
+
+    def head(self, pr, actor, approval=False):
+        pull = self.pull(pr, actor)
         sha = pull["head"]["sha"]
-        require(re.fullmatch("[0-9a-f]{40}", sha), "Invalid commit")
         if approval and self.settings.get("require_approval", True) is not False:
             latest = {}
             for page in range(1, 11):
@@ -142,7 +150,57 @@ class GitHub:
 
     def comment(self, pr, text):
         require(len(text) < COMMENT_LIMIT, "Review too large")
-        self.request(f"issues/{pr}/comments", {"body": text})
+        return self.request(f"issues/{pr}/comments", {"body": text})
+
+    def edit(self, comment_id, text):
+        self.request(f"issues/comments/{comment_id}", {"body": text}, "PATCH")
+
+    def pull_state(self, pr):
+        """Read an earlier PR once. Any failure is unknown, never merged."""
+        if pr not in self.states:
+            try:
+                pull = self.request(f"pulls/{pr}")
+                merged = pull["merged"] is True
+                self.states[pr] = (
+                    "merged" if merged else {"open": "open", "closed": "closed"}[pull["state"]]
+                )
+            except READ_ERRORS:
+                self.states[pr] = "unknown"
+        return self.states[pr]
+
+    def changed_folders(self, pr, actor, sha):
+        """Match the PR's files to registered folders. The hosted parser reads only .openci_cf/."""
+        pull = self.pull(pr, actor)
+        require(pull["head"]["sha"] == sha, "Head moved")
+        names, removed, seen = set(), set(), 0
+        for page in range(1, 62):
+            files = self.request(f"pulls/{pr}/files?per_page=50&page={page}")
+            seen += len(files)
+            for item in files:
+                previous = item.get("previous_filename")
+                if item["status"] == "removed":
+                    removed.add(item["filename"])
+                else:
+                    names.add(item["filename"])
+                if item["status"] == "renamed":
+                    removed.add(previous)
+            if len(files) < 50:
+                break
+        # GitHub lists at most 3000 files. Never treat a partial list as the whole change.
+        require(seen == pull["changed_files"], "Incomplete list of changed files")
+        changed = names | removed
+        affected = [
+            name
+            for name in sorted(self.settings["targets"])
+            if any(item.startswith(name + "/.openci_cf/") for item in changed)
+        ]
+        gone = [name for name in affected if name + "/.openci_cf/config.yaml" in removed - names]
+        pipelines = [
+            match[1]
+            for item in sorted(names)
+            if (match := re.fullmatch(r"\.openci_cf/pipelines/([A-Za-z0-9_.-]+)\.yaml", item))
+        ]
+        return [name for name in affected if name not in gone], gone, pipelines[:5]
 
     def file(self, sha, name):
         blob = self.request(f"contents/{name}?ref={sha}")

@@ -31,8 +31,8 @@ function route(reload=false){
   if(reload){
     scrollRoot.scrollTop=scroll
     if(active===pane)$('[data-pane][aria-pressed=true]')?.focus({preventScroll:true})
-    const search=$('#search')
-    if(search&&active.id==='search'){
+    const search=['search','resource-search'].includes(active.id)&&$('#'+active.id)
+    if(search){
       search.focus({preventScroll:true})
       search.setSelectionRange(active.selectionStart,active.selectionEnd,active.selectionDirection)
     }
@@ -79,6 +79,7 @@ async function copyValue(value,button){
 }
 document.addEventListener('input',e=>{
   if(e.target.id==='search')update({query:e.target.value})
+  if(e.target.id==='resource-search')findResources({query:e.target.value})
 })
 document.addEventListener('change',e=>{
   if(e.target.hasAttribute('data-order')){
@@ -153,6 +154,7 @@ document.addEventListener('click',e=>{
   if(d.act==='close')dialog.close()
   if(d.act==='help')openHelp()
   if(d.pane)showPane(d.pane)
+  if('risky' in d)findResources({risky:!find.risky})
 })
 document.addEventListener('focusin',e=>{
   if(e.target.matches('[data-group]'))showFilter(e.target)
@@ -173,13 +175,15 @@ document.addEventListener('keydown',e=>{
   }
   if(key==='Escape'){
     if(e.target.id==='search'&&state.query){e.preventDefault();e.target.value='';update({query:''});return}
+    if(e.target.id==='resource-search'&&e.target.value){e.preventDefault();e.target.value='';findResources({query:''});return}
     if(current){location.hash=url();return}
     if($('.filters')&&!$('.filters').hidden){$('.filter').click();$('.filter').focus();return}
     e.target.blur();return
   }
   if(e.target.matches('input,select,textarea'))return
   if(key==='?'){e.preventDefault();openHelp(true);return}
-  if(key==='/'&&$('#search')){e.preventDefault();$('#search').focus();$('#search').select();return}
+  const finder=$('#search')||$('#resource-search')
+  if(key==='/'&&finder){e.preventDefault();finder.focus();finder.select();return}
   if(key==='ArrowDown'||key==='ArrowUp'){
     const links=[...document.querySelectorAll('.open:not([hidden] *)')]
     if(!links.length||!e.target.matches('.open,body,main'))return

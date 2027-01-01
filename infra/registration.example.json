@@ -5,6 +5,7 @@
   "github_token": "REPLACE",
   "webhook_secret": "REPLACE",
   "operators": ["ci-service"],
+  "auto_preview": false,
   "require_approval": true,
   "reviewers": ["reviewer"],
   "callers": {

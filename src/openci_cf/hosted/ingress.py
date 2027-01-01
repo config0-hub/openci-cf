@@ -13,7 +13,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..cloudformation import Failure, require
-from .github import ClosedPullRequest, GitHub, command, folders
+from .github import ClosedPullRequest, GitHub, command, digest, folders
 from .registry import Conflict, Registry, registration, run_id_for
 
 
@@ -50,11 +50,69 @@ def api(event, settings, raw):
     }
 
 
+class Ignored(Exception):
+    """A valid delivery that starts nothing. GitHub receives the reason, the PR gets no comment."""
+
+
+def automatic(data, settings):
+    """Accept an opened or pushed PR. Prepare resolves its folders and repeats every check."""
+    if data["action"] not in ("opened", "synchronize"):
+        raise Ignored("pull_request_action")
+    if settings.get("auto_preview") is not True:
+        raise Ignored("auto_preview_disabled")
+    pull, actor = data["pull_request"], data["sender"]["login"]
+    pr, sha = pull["number"], pull["head"]["sha"]
+    if (
+        data["repository"]["full_name"] != settings["repo"]
+        or pull["head"]["repo"]["full_name"] != settings["repo"]
+        or actor not in settings["operators"]
+    ):
+        raise PermissionError
+    require(type(pr) is int and pr > 0 and re.fullmatch("[0-9a-f]{40}", sha), "Invalid pull request")
+    if pull["base"]["ref"] != settings["base"]:
+        raise Ignored("other_base_branch")
+    moment = timestamp(pull["updated_at"])
+    # GitHub signs the transition as well. A later push can already show in the pull request.
+    before, after = data.get("before"), data.get("after", sha)
+    if after != sha:
+        raise Ignored("pull_request_head_changed")
+    try:
+        live = GitHub(settings).pull(pr, actor)
+    except ClosedPullRequest:
+        raise Ignored("pull_request_not_open") from None
+    # An older live record is a delayed read, which Prepare checks again. At the same second the
+    # live head wins. Nothing is saved, so a redelivery can still start the run.
+    if live["head"]["sha"] != sha and timestamp(live["updated_at"], fresh=False) >= moment:
+        raise Ignored("pull_request_head_changed")
+    # The delivery header is unsigned. Signed fields give a redelivery the same run, and the
+    # previous head separates two pushes of one commit within a second.
+    key = "pr-" + digest([pr, data["action"], before, sha, pull["updated_at"]])
+    return key, {
+        "action": "plan",
+        "folders": [],
+        "trigger_event": data["action"],
+        "commit_hash": sha,
+        "actor": actor,
+        "notification_target": {"type": "github_pr", "pr_number": pr},
+    }
+
+
+def timestamp(value, fresh=True):
+    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(
+        moment.tzinfo and (not fresh or -60 <= time.time() - moment.timestamp() <= 600),
+        "Stale delivery",
+    )
+    return moment
+
+
 def webhook(event, settings, raw):
     headers = {k.lower(): v for k, v in event["headers"].items()}
     expected = "sha256=" + hmac.digest(settings["webhook_secret"].encode(), raw, "sha256").hex()
     if not hmac.compare_digest(expected, headers.get("x-hub-signature-256", "")):
         raise PermissionError
+    if headers.get("x-github-event") == "pull_request":
+        return automatic(json.loads(raw), settings)
     if headers.get("x-github-event") != "issue_comment":
         return None
     data = json.loads(raw)
@@ -75,8 +133,7 @@ def webhook(event, settings, raw):
     require(
         type(pr) is int and pr > 0 and type(comment["id"]) is int and comment["id"] > 0, "Invalid IDs"
     )
-    created = datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00"))
-    require(created.tzinfo and -60 <= time.time() - created.timestamp() <= 600, "Stale delivery")
+    timestamp(comment["created_at"])
     git = GitHub(settings)
     try:
         sha = git.head(pr, actor)
@@ -144,6 +201,8 @@ def handler(event, context):
             key, request = parsed
         else:
             return response(404)
+    except Ignored as exc:
+        return response(200, ignored=True, reason=str(exc))
     except PermissionError:
         return response(403)
     except (Failure, ValueError, TypeError, AttributeError, KeyError):

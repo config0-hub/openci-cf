@@ -1,6 +1,20 @@
 'use strict'
 const product='cf',products={cf:'CloudFormation'}
 const operationNames=['Add','Modify','Remove']
+const plural=(n,noun)=>n+' '+noun+(n===1?'':'s')
+// Native effect of one change. A missing Replacement falls back to the policy.
+const effect=c=>c.Action==='Remove'?'removal':c.Action!=='Modify'?'':
+  c.Replacement==='True'||(!Object.hasOwn(c,'Replacement')&&c.PolicyAction?.startsWith('ReplaceAnd'))?'replacement':
+  c.Replacement==='Conditional'?'conditional replacement':''
+const effects=['removal','replacement','conditional replacement']
+// CloudFormation leaves the effect of these open, for example Dynamic.
+const unclear=r=>r.changes?.filter(c=>!['Add','Modify','Remove','Import'].includes(c.Action)).length||0
+// The runner lists no resources for a stack in one of these states.
+const unread=r=>!!r.resources&&['NOT_FOUND','DELETE_COMPLETE','DELETE_IN_PROGRESS','REVIEW_IN_PROGRESS'].includes(r.before?.StackStatus)
+const healthy=['CREATE_COMPLETE','UPDATE_COMPLETE','IMPORT_COMPLETE']
+const troubled=r=>r.action==='report'&&!!r.stack_status&&!healthy.includes(r.stack_status)
+const skips={no_match:'No registered folder to preview',target_busy:'Target busy'}
+const triggers={opened:'Automatic · PR opened',synchronize:'Automatic · new commit'}
 let snapshot,local
 const targets=new Map(),checks=new Map()
 const formatDay=t=>new Date(t).toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric',timeZone:'UTC'})
@@ -27,10 +41,10 @@ function records(data){
     if(r.folder_status)started.add(r.run_id)
     if(r.folder_status!=='succeeded')incomplete.add(r.run_id)
   }
-  return data.runs.map((r,index)=>{
+  const all=data.runs.map((r,index)=>{
     const id=r.run_id,repo=local?'Local journal':r.repo_name
     const short=encodeURIComponent(id)+(r.folder_key||'')
-    const target=local?r.name:r.folder||r.pipeline||id.slice(0,12)
+    const target=local?r.name:r.folder||r.pipeline||(r.skipped&&r.pr_number?'PR #'+r.pr_number:id.slice(0,12))
     const i=JSON.stringify(local?[r.account,r.region,r.name]:[repo,r.folder||id])
     const drift=r.action==='drift'
     const finding=drift?(r.drift_detected===true?'Drifted':r.drift_detected===false?'Clean':'Unknown'):''
@@ -42,26 +56,28 @@ function records(data){
     const state=perFolder&&r.folder
       ? r.folder_status??(terminal?undefined:r.status)
       : executionNames[r.folder_status]==='Failed'?r.folder_status:r.status
+    const busy=r.skipped==='target_busy'&&!r.reconciliation
     const execution=r.reconciliation?'Unresolved'
+      : busy?'Skipped'
       : local&&state==='submitted'?'Submitted'
       : Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
     // Poll can verify a change before the controller saves the terminal run.
     const confirmed=r.request_only===false&&['apply','destroy'].includes(r.action)
     const verifiedStack=confirmed&&runFailed&&r.folder_status==='succeeded'&&!r.reconciliation?r.stack_status:''
-    const overall=verifiedStack||(perFolder&&runFailed&&execution!=='Failed')?'Overall run failed.'
+    const overall=verifiedStack||(perFolder&&runFailed&&!busy&&execution!=='Failed')?'Overall run failed.'
       : completedPreview&&executionNames[r.status]==='In progress'?'Overall run in progress.':''
     // Before any folder starts and after all succeed, triage by the run alone.
-    const blocked=preview&&r.folder_key&&runFailed&&!started.has(id)
+    const blocked=!busy&&preview&&r.folder_key&&runFailed&&!started.has(id)
     const triage=blocked||(completedPreview&&!incomplete.has(id))?executionNames[r.status]:execution
     const failed=triage==='Failed',running=triage==='In progress'
     const totals=operationNames.map(name=>r.changes?.filter(c=>c.Action===name).length||0)
-    const risk=preview&&!!(r.resources||totals[2]||
-      r.changes?.some(c=>['True','Conditional'].includes(c.Replacement)||
-        (!Object.hasOwn(c,'Replacement')&&c.PolicyAction?.startsWith('ReplaceAnd'))))
-    const attention=risk||failed||execution==='Unresolved'||execution==='Unknown'||(drift&&finding!=='Clean')
+    const others=(r.changes?.length||0)-totals.reduce((a,b)=>a+b,0)
+    const risks=effects.map(name=>[name,r.changes?.filter(c=>effect(c)===name).length||0]).filter(([,n])=>n)
+    const risk=preview&&!!(r.resources||risks.length)
+    const attention=risk||troubled(r)||(preview&&unclear(r)>0)||failed||['Unresolved','Unknown','Skipped'].includes(execution)
     const pr=Number.isSafeInteger(r.pr_number)&&r.pr_number>0?r.pr_number:null
     const verb=(Object.hasOwn(actions,r.action)?actions[r.action]:'Run')+(r.request_only?' request':'')
-    const row={...r,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,risk,
+    const row={...r,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,others,risks,risk,
       preview,attention,overall,verifiedStack,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
     if(!targets.has(i))targets.set(i,[])
     targets.get(i).push(row)
@@ -71,7 +87,17 @@ function records(data){
     }
     return row
   })
+  // Only the current finding of a target needs attention. A lock that needs recovery always does.
+  for(const list of checks.values())for(const r of list){
+    r.attention=r.execution==='Unresolved'||(r===list[0]&&r.execution==='Skipped')||
+      (r===currentCheck(list)&&!r.running&&(r.failed||r.finding!=='Clean'))
+  }
+  // An earlier preview no longer matters once the target has a newer run.
+  for(const [newest] of targets.values())if(newest.unmerged)newest.attention=true
+  return all
 }
+// A check in progress or skipped has no finding, so the last settled one stays current.
+const currentCheck=list=>list?.find(r=>!r.running&&r.execution!=='Skipped')||list?.[0]
 function detailFor(rows,id){
   if(!id)return
   const exact=rows.find(r=>r.short===id)
@@ -79,9 +105,9 @@ function detailFor(rows,id){
   // An accepted pipeline has a run link before Prepare creates folder links.
   const folders=rows.filter(r=>r.id===id&&r.folder_key)
   if(!folders.length)return
-  const {repo,pipeline,verb,pr,sha,time,status,drift}=folders[0]
+  const {repo,pipeline,verb,pr,sha,time,status,drift,execution}=folders[0]
   return {id,repo,pipeline,verb,pr,sha,time,status,drift,folders,target:pipeline||'All folders',
-    execution:executionNames[status]||'Unknown'}
+    execution:execution==='Skipped'?execution:executionNames[status]||'Unknown'}
 }
 function sourceLink(r){
   if(r.pr&&/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/[a-zA-Z0-9_.-]+$/.test(r.repo)&&!['.','..'].includes(r.repo.split('/')[1])){
