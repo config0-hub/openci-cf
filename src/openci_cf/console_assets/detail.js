@@ -30,7 +30,7 @@ function detail(r,pane='evidence'){
     ${fact(local?'Source':'Repository',esc(r.repo))}
     ${r.pr?fact('Pull request',sourceLink(r)):''}
     ${r.sha?fact('Commit',`<code title="${esc(r.sha)}">${esc(r.sha.slice(0,8))}</code>${copy(r.sha,'commit SHA')}`):''}
-    ${r.confirmed?people(r):''}
+    ${r.confirmed?people(r):r.attempt?fact('Confirmation posted by',esc(r.actor||'')):''}
     ${r.account?fact('AWS account',esc(r.account)):''}
     ${r.region?fact('Region',esc(r.region)):''}
     ${r.pipeline?fact('Pipeline',esc(r.pipeline)+stepLabel(r)):''}
@@ -80,7 +80,7 @@ const journalReminder=(verb,format=String)=>`Use the same journal. If you specif
 const commandWord=word=>`<code>${word}</code>`
 const checkpointNote=r=>r.verifiedStack&&r.pipeline?'No checkpoint credit.':''
 function nextStep(r){
-  const execution=r.verifiedStack?'Stack · '+r.verifiedStack:r.preview&&r.overall?'Folder · '+r.execution:r.execution
+  const execution=r.verifiedStack?'Stack · '+r.verifiedStack:r.preview&&r.overall?'Folder · '+r.execution:r.outcome||r.execution
   const reminder=local&&r.reconciliation?journalReminder('abandon'):''
   const summary=[r.repo,r.verb+' · '+r.target,runDate(r),execution,r.finding,r.overall,checkpointNote(r),r.reconciliation,reminder,warningLabel(r),r.sha,r.id].filter(Boolean).join('\n')
   return `<section class="panel next"><h2>${r.pr?'Review on GitHub':'Read only'}</h2>
@@ -89,13 +89,13 @@ function nextStep(r){
 }
 function record(r){
   return `<dl class="record">${coded('Run ID',r.id)}${coded('Run status',r.status)}${coded('Folder status',r.folder_status)}
-  ${coded('Engine ID',r.execution_id)}${coded('Pinned commit',r.sha)}${coded(r.request_only===false?'Confirmed by':r.trigger_event?'Pushed or opened by':'Requested by',r.actor)}${coded('Requested by',r.requester)}${coded('Pipeline',r.pipeline)}
+  ${coded('Engine ID',r.execution_id)}${coded('Pinned commit',r.sha)}${coded(r.attempt?'Confirmation posted by':r.request_only===false?'Confirmed by':r.trigger_event?'Pushed or opened by':'Requested by',r.actor)}${coded('Requested by',r.requester)}${coded('Pipeline',r.pipeline)}
   ${nativeFacts(r)}${fact('Started',runDate(r))}</dl>`
 }
 function nativeFacts(r){
   return coded(local?'Config file':'Folder',r.folder)+coded('Stack name',r.name)+coded('Operation',r.operation)+
     coded('Stack ARN',r.stack_id||r.arn)+coded('Change set ARN',r.change_set_id)+coded('Detection ID',r.detection_id)+
-    coded('Recorded status',r.stack_status)+
+    coded('Recorded status',r.stack_status)+coded('Status after the failure',r.ended_status)+
     (r.before?.StackStatus==='NOT_FOUND'?fact('Previous status','No stack before the preview'):coded('Previous status',r.before?.StackStatus))+
     coded('Stack created',r.before?.CreationTime)+coded('Previous update',r.before?.LastUpdatedTime)+
     coded('Termination protection',r.before?.EnableTerminationProtection)
@@ -114,10 +114,18 @@ const holder=r=>{
   const label=Object.hasOwn(actions,r.busy_action)?actions[r.busy_action].toLowerCase():''
   return label?` (${label}${Number.isSafeInteger(r.busy_pr_number)?' from PR #'+r.busy_pr_number:''})`:''
 }
+// The reason for a refusal stays on GitHub.
+const attempts={
+  pending:'The service is checking this confirmation. No change has started.',
+  refused:'This confirmation was not accepted. It started no change. The reply on GitHub gives the reason.',
+  unverified:'The service could not finish checking this confirmation. It started no change. See the reply on GitHub.'
+}
 // What CloudFormation reported for a confirmed change, apart from what was approved.
 function changeOutcome(r){
   const reported=r.verifiedStack?'':r.execution==='Completed'&&r.stack_status?`CloudFormation reported ${esc(r.stack_status)}.`:
-    r.execution==='In progress'?'The change has no verified result yet.':'No completed result is recorded.'
+    r.execution==='In progress'?'The change has no verified result yet.':
+    r.ended_status?`The change failed. CloudFormation reported ${esc(r.ended_status)}.`:
+    r.not_started?'The change did not start. No job was sent to the engine.':'No completed result is recorded.'
   const approved=outline(r)
   if(!approved)return reported
   const list=r.resources?unread(r)?`When approved, ${approved}.`:`The approved inventory: ${approved}. The inventory cannot predict which resources a deletion retains.`:
@@ -125,7 +133,7 @@ function changeOutcome(r){
   return [reported,esc(list)].filter(Boolean).join(' ')
 }
 function evidence(r){
-  let label=(r.preview&&r.overall?'Folder':r.verb)+' · '+r.execution,explanation='',kind='neutral'
+  let label=(r.preview&&r.overall?'Folder':r.verb)+' · '+esc(r.outcome||r.execution),explanation='',kind='neutral'
   if(r.reconciliation){
     kind='warn'
     explanation=esc(r.reconciliation)
@@ -147,6 +155,8 @@ function evidence(r){
     explanation=r.finding==='Unknown'?'The check has no conclusive result.':'CloudFormation reports stack drift only. Property differences are unavailable.'
   }else if(r.request_only){
     explanation='An approval request does not execute a change.'
+  }else if(r.attempt){
+    explanation=attempts[r.confirmation]
   }else if(r.confirmed){
     explanation=changeOutcome(r)
   }else if(unread(r)){

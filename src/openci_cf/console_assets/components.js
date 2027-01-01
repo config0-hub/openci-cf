@@ -139,7 +139,7 @@ function scopeRows(){
   return base.filter(r=>{
     if(['repo','region','execution','verb'].some(k=>state[k]&&r[k]!==state[k]))return false
     if(state.when&&snapshot-r.time>({'Last hour':1,'Last 24 hours':24,'Last 3 days':72}[state.when]*36e5))return false
-    const text=[r.id,r.sha,r.repo,r.actor,r.requester,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.finding,r.risk?'risky':'',r.stack_id||r.arn,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline,triggers[r.trigger_event]].join(' ').toLowerCase()
+    const text=[r.id,r.sha,r.repo,r.actor,r.requester,r.pr?'#'+r.pr:'',r.folder,r.target,r.region,r.account,r.verb,r.execution,r.outcome,r.finding,r.risk?'risky':'',r.stack_id||r.arn,r.change_set_id,r.name,r.execution_id,r.status,r.pipeline,triggers[r.trigger_event]].join(' ').toLowerCase()
     return terms.every(q=>text.includes(q))
   })
 }
@@ -184,7 +184,7 @@ function result(r){
   if(historicalCheck(r))return `<span class="past-result">${status(r.finding)}<small>Historical</small></span>`
   if(r.drift)return status(r.finding)
   if(r.verifiedStack)return `<span>${esc(r.verifiedStack).replaceAll('_','_<wbr>')}</span>`
-  if(r.execution==='Failed')return '<span class="bad">Failed</span>'
+  if(r.execution==='Failed')return `<span class="bad">${esc(r.outcome||'Failed').replaceAll('_','_<wbr>')}</span>`
   if(r.execution==='In progress')return '<span class="muted">In progress</span>'
   if(r.action==='report'&&r.overall)return `<span>${troubled(r)?troubledStatus(r):esc(r.stack_status||'No evidence')} ${overallStatus(r)}</span>`
   if(r.request_only)return 'Request only'
@@ -221,7 +221,7 @@ function historyStrip(r){
   }).join('')}</div>`
 }
 function runLink(r,label){
-  const outcome=r.verifiedStack?esc(r.verifiedStack)+' · '+r.overall:r.execution+(r.preview&&r.overall?' · '+r.overall:'')
+  const outcome=r.verifiedStack?esc(r.verifiedStack)+' · '+r.overall:esc(r.outcome||r.execution)+(r.preview&&r.overall?' · '+r.overall:'')
   return `<a class="open" href="${url(r.short)}" data-id="${r.short}" aria-label="${historicalCheck(r)?'Historical check':r.verb} · ${esc(r.target)} · ${findingLabel(r)?findingLabel(r)+" · ":""}${outcome}${r.pr?' · PR '+r.pr:''}">${esc(label)}</a>`
 }
 function row(r){

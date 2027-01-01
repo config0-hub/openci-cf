@@ -207,6 +207,45 @@ test('a confirmed change shows who did it, the outcome and what was approved apa
   for(const r of [failed,running])assert.doesNotMatch(context.evidence(r),/CloudFormation reported/)
 })
 
+test('a failed change says whether it ended, never started or has no recorded status',()=>{
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+  const plain=html=>html.replace(/<wbr>/g,'').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
+  const change={action:'apply',request_only:false,folder:'a',actor:'bob',requester:'ann',status:'failed',folder_status:'failed'}
+  const [ended,idle,unknown,uncertain]=rows(
+    {...change,ended_status:'UPDATE_ROLLBACK_COMPLETE',changes:[{Action:'Add'}]},{...change,not_started:true},change,
+    {...change,status:'infrastructure_error',folder_status:'infrastructure_error',reconciliation:'Do not resubmit.'})
+  assert.match(plain(context.result(ended)),/Failed · UPDATE_ROLLBACK_COMPLETE/)
+  assert.match(plain(context.evidence(ended)),/Apply · Failed · UPDATE_ROLLBACK_COMPLETE.*The change failed\. CloudFormation reported UPDATE_ROLLBACK_COMPLETE\. The approved change set/)
+  assert.match(plain(context.result(idle)),/Not started/)
+  assert.match(plain(context.evidence(idle)),/Apply · Not started.*did not start\. No job was sent/)
+  assert.match(plain(context.evidence(unknown)),/Apply · Failed No completed result is recorded/)
+  for(const r of [unknown,uncertain])assert.doesNotMatch(context.evidence(r),/CloudFormation reported|did not start/)
+  assert.match(context.result(uncertain),/Do not resubmit/)
+  for(const r of [ended,idle])assert.ok(context.nextStep(r).includes(r.outcome)&&context.row(r).includes(r.outcome))
+  const matches=js('filters').runs.find(([key])=>key==='changes')[2]
+  assert.ok([ended,idle,unknown,uncertain].every(matches)&&ended.failed&&idle.failed)
+})
+
+test('a confirmation that was not accepted is never listed as a confirmed change',()=>{
+  Object.assign(context,{view:'runs',isDrift:()=>false})
+  const post={action:'destroy',request_only:false,folder:'',actor:'<b>',status:'failed',confirmation:'refused'}
+  const [refused,unverified,pending,busy]=rows(post,{...post,status:'infrastructure_error',confirmation:'unverified'},
+    {...post,status:'accepted',confirmation:'pending'},{...post,skipped:'target_busy',busy_folder:'a',busy_run:'owner'})
+  const matches=js('filters').runs.find(([key])=>key==='changes')[2]
+  for(const r of [refused,unverified,pending,busy]){
+    assert.ok(!r.confirmed&&!matches(r))
+    assert.equal(r.verb,'Destroy confirmation')
+    assert.match(context.record(r),/Confirmation posted by.*&lt;b&gt;/)
+    assert.doesNotMatch(context.record(r)+context.row(r),/Confirmed by|&lt;b&gt; confirmed/)
+  }
+  assert.match(context.result(refused),/Confirmation refused/)
+  assert.match(context.evidence(refused),/was not accepted\. It started no change/)
+  assert.match(context.evidence(unverified),/could not finish checking/)
+  assert.match(context.evidence(pending),/checking this confirmation/)
+  assert.match(context.evidence(busy),/Target busy.*Nothing ran/s)
+  assert.ok(refused.failed&&unverified.failed&&pending.running&&!busy.failed)
+})
+
 test('partial report distinguishes stack evidence, folder outcomes and overall failure',()=>{
   const report={action:'report',status:'failed'}
   const [good,failed,missing]=rows(

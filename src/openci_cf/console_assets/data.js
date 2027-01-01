@@ -77,7 +77,13 @@ function records(data){
       : local&&state==='submitted'?'Submitted'
       : Object.hasOwn(executionNames,state)?executionNames[state]:'Unknown'
     // Poll can verify a change before the controller saves the terminal run.
-    const confirmed=r.request_only===false&&['apply','destroy'].includes(r.action)
+    const posted=r.request_only===false&&['apply','destroy'].includes(r.action)
+    // A confirmation that was refused or is still being checked is not a confirmed change.
+    const attempt=posted&&['pending','refused','unverified'].includes(r.confirmation)
+    const confirmed=posted&&!attempt
+    const outcome=r.reconciliation||busy||execution!=='Failed'?'':
+      attempt?(r.confirmation==='refused'?'Confirmation refused':'Not started'):
+      r.ended_status?'Failed · '+r.ended_status:r.not_started?'Not started':''
     const verifiedStack=confirmed&&runFailed&&r.folder_status==='succeeded'&&!r.reconciliation?r.stack_status:''
     const overall=verifiedStack||(perFolder&&runFailed&&!busy&&execution!=='Failed')?'Overall run failed.'
       : completedPreview&&executionNames[r.status]==='In progress'?'Overall run in progress.':''
@@ -91,8 +97,8 @@ function records(data){
     const risk=preview&&!!(r.resources||risks.length)
     const attention=risk||troubled(r)||(preview&&unclear(r)>0)||failed||['Unresolved','Unknown','Skipped'].includes(execution)
     const pr=Number.isSafeInteger(r.pr_number)&&r.pr_number>0?r.pr_number:null
-    const verb=(Object.hasOwn(actions,r.action)?actions[r.action]:'Run')+(r.request_only?' request':'')
-    const row={...r,confirmed,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,others,risks,risk,
+    const verb=(Object.hasOwn(actions,r.action)?actions[r.action]:'Run')+(r.request_only?' request':attempt?' confirmation':'')
+    const row={...r,confirmed,attempt,outcome,index,id,repo,short,target,i,drift,finding,execution,failed,running,totals,others,risks,risk,
       preview,attention,overall,verifiedStack,pr,verb,sha:r.commit_hash,time:r.created_at*1000}
     if(!targets.has(i))targets.set(i,[])
     targets.get(i).push(row)

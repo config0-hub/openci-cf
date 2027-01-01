@@ -15,7 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .engine import reconcile
 from .hosted.registry import folder_key
-from .hosted.report import RECONCILE, dispatch_possible
+from .hosted.report import RECONCILE, confirmation, dispatch_possible, ended
 
 STATIC = Path(__file__).with_name("console_assets")
 TYPES = {
@@ -127,6 +127,9 @@ def hosted_history(table_name, trigger):
         folders = run.get("selection", run.get("folders", []))
         if run["action"] in ("apply", "destroy"):
             base["request_only"] = "confirm" not in run
+            confirmed = confirmation(run)
+            if confirmed not in (None, "accepted"):
+                base["confirmation"] = confirmed
             base.update(advice(run))
             # Requests have no jobs. Prepare saves the whole pipeline in execution
             # order (already reversed for destroy) before checking the selected step.
@@ -158,6 +161,12 @@ def hosted_history(table_name, trigger):
                 target["folder_status"] = fields(row, "status").get("status")
                 if row.get("status") == "infrastructure_error" and dispatch_possible(row):
                     target["reconciliation"] = "Dispatch may be unresolved." + RECONCILE
+                if "confirm" in run and row.get("status") in ("failed", "infrastructure_error"):
+                    # The reason stays private. Only these two facts about the change leave the registry.
+                    if ended(row):
+                        target["ended_status"] = ended(row)
+                    elif not dispatch_possible(row):
+                        target["not_started"] = True
                 if run["action"] == "drift" and row.get("status") == "succeeded":
                     detected = row.get("drift_detected")
                     expected = "DRIFTED" if detected else "IN_SYNC"
