@@ -6,6 +6,7 @@ import hmac
 import io
 import json
 import os
+import re
 import runpy
 import shlex
 import subprocess
@@ -221,8 +222,8 @@ class Harness:
         if path.startswith("collaborators/"):
             return {"permission": "write"}
         if path.startswith("pulls/7/files?"):
-            page = int(path.split("page=")[-1])
-            return self.files[(page - 1) * 50 : page * 50]
+            size, page = map(int, re.fullmatch(r".*\?per_page=(\d+)&page=(\d+)", path).groups())
+            return self.files[(page - 1) * size : page * size]
         if path in self.pulls:
             return self.pulls[path]
         if path.startswith("issues/comments/"):
@@ -236,7 +237,7 @@ class Harness:
                 "updated_at": self.updated.isoformat(),
                 "changed_files": len(self.files),
                 "head": {"sha": self.head, "repo": repo},
-                "base": {"ref": "main", "repo": repo},
+                "base": {"ref": "main", "sha": "d" * 40, "repo": repo},
                 "user": {"login": "author"},
             }
         if path.startswith("pulls/7/reviews"):

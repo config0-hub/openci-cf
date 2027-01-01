@@ -277,19 +277,29 @@ still has to approve, request a change and confirm it.
   change elsewhere cannot alter the template. The whole pull request is compared, not
   only the last push. A folder whose `config.yaml` is removed is named and not previewed.
   Its stack stays as it is.
+* **A complete file list.** The service reads the list of changed files twice and checks the
+  pull request before, between and after. The head, the base branch and its commit, and the
+  file count must stay the same. Both lists must match, have that many files and name each
+  file once. Otherwise nothing is previewed and nothing can be applied from that run. The
+  reply says why. Post `cf plan` for the folders. After a push that moved the head, wait
+  for the new commit's preview.
 * **Nothing to preview.** One comment says so and the run ends without reading a stack.
   If a pipeline file changed, the comment gives its command. An automatic preview
   covers folders. Request `cf plan pipeline NAME` before confirming pipeline steps.
 * **Busy target.** If another run holds a selected target, the whole preview is skipped.
-  Nothing is queued. The reply names the folder and the run that holds it. Post the
-  command from the reply after that run ends.
-* **A newer commit.** Each commit gets its own preview. An older event is ignored, and a
-  preview that ends after a newer push says it does not cover that commit. A plan never
-  carries over to a new head.
+  Nothing is queued. The reply names the folder and the run that holds it. If that run is
+  active, post the command from the reply after it ends. If it ended and still holds the
+  lock, its outcome is unresolved. Have an operator check it, and do not resubmit.
+* **A newer commit.** Each commit gets its own preview. An event for an older push is
+  ignored, even if the newer push came in the same second. If GitHub still returns an older
+  pull request record at that moment, the run checks the head again before it previews
+  anything. A preview that ends after a newer push says it does not cover that commit. A
+  plan never carries over to a new head.
 * **Repeated deliveries.** The same signed event returns the original run. An event older
   than ten minutes is refused, so a late redelivery needs a manual `cf plan`.
-* **Large changes.** More than 20 folders, or a file list GitHub cannot return in full,
-  fails without a preview. Post `cf plan` for up to 20 folders at a time.
+* **Large changes.** More than 20 folders, more than 3000 changed files, or a file list that
+  takes over four minutes to read fails without a preview. Post `cf plan` for up to
+  20 folders at a time.
 
 An ignored event gets HTTP 200 with `{"ignored":true,"reason":"…"}` and no comment. Look
 at the webhook's recent deliveries in GitHub. The reasons are `pull_request_action`,
@@ -366,9 +376,20 @@ Commit abc1234 · Requested by ci-service
   1 of 2 folders, 1 unknown" covers only the folders with a verified result. A shortened
   preview cannot authorize a change.
 
-The short "accepted" comment is edited to point to the result when the run ends. If the
-workflow is stopped from outside, the finalizer has no GitHub access and the comment
-stays as it was. Check the registry.
+The short "accepted" comment is edited when the run ends. It says one of these:
+
+* **See the result comment.** The result was posted.
+* **The result was posted, but it is not a complete review.** The preview was too large for
+  one comment. It cannot authorize a change.
+* **The result comment could not be confirmed.** GitHub did not confirm the post, so the
+  result may or may not be visible. Check the registry. A visible preview cannot authorize a
+  change, even if it suggests one. Follow the notice. It gives the command for a new
+  preview, or says not to resubmit when the outcome is unresolved.
+
+The comment stays as it was if the edit fails, or if the registered repository or trigger
+changed during the run. The service never edits a comment in another repository. It also
+stays if the workflow is stopped from outside, because the finalizer has no GitHub access.
+Check the registry in these cases.
 
 ### Last apply from an unmerged pull request
 

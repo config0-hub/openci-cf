@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import re
+import time
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import quote
 
@@ -13,6 +14,10 @@ from .. import config
 from ..cloudformation import Failure, require
 
 COMMENT_LIMIT = 60000
+# GitHub lists at most 3000 files of a pull request, 100 on a page.
+FILE_LIMIT, FILE_PAGE = 3000, 100
+# Half of the controller's Lambda timeout, so a slow list still leaves time for the reply.
+FILE_SECONDS = 240
 READ_ERRORS = (Failure, HTTPException, OSError, LookupError, TypeError, ValueError)
 
 
@@ -71,6 +76,24 @@ def command(body):
     return {"action": action, "folders": folders(args[0].split(","))}
 
 
+def unmoved(first, later, sha):
+    """A file list describes one commit only if the pull request stays the same around it."""
+    require(later["head"]["sha"] == sha, "Head moved")
+
+    def place(pull):
+        head, base = pull["head"], pull["base"]
+        return (
+            pull["state"],
+            head["repo"]["full_name"],
+            base["repo"]["full_name"],
+            base["ref"],
+            base["sha"],
+            pull["changed_files"],
+        )
+
+    require(place(later) == place(first), "Pull request changed while its files were read")
+
+
 class DataLoader(config.Loader):
     def compose_node(self, parent, index):
         require(not self.check_event(yaml.AliasEvent), "YAML aliases disabled")
@@ -101,7 +124,7 @@ class GitHub:
             response = conn.getresponse()
             require(response.status == (201 if method == "POST" else 200), "GitHub request failed")
             # A page of changed files includes their patches. Lists beyond this size fail to parse.
-            return json.loads(response.read(2**24))
+            return json.loads(response.read(2**25))
         finally:
             conn.close()
 
@@ -168,26 +191,44 @@ class GitHub:
                 self.states[pr] = "unknown"
         return self.states[pr]
 
-    def changed_folders(self, pr, actor, sha):
-        """Match the PR's files to registered folders. The hosted parser reads only .openci_cf/."""
-        pull = self.pull(pr, actor)
-        require(pull["head"]["sha"] == sha, "Head moved")
-        names, removed, seen = set(), set(), 0
-        for page in range(1, 62):
-            files = self.request(f"pulls/{pr}/files?per_page=50&page={page}")
-            seen += len(files)
-            for item in files:
-                previous = item.get("previous_filename")
-                if item["status"] == "removed":
-                    removed.add(item["filename"])
-                else:
-                    names.add(item["filename"])
-                if item["status"] == "renamed":
-                    removed.add(previous)
-            if len(files) < 50:
+    def files(self, pr, expected, deadline):
+        """Read every page once. Never treat a partial or repeating list as the whole change."""
+        found = []
+        for page in range(1, FILE_LIMIT // FILE_PAGE + 2):
+            require(time.monotonic() < deadline, "Changed files took too long to read")
+            batch = self.request(f"pulls/{pr}/files?per_page={FILE_PAGE}&page={page}")
+            for item in batch:
+                previous = item["previous_filename"] if item["status"] == "renamed" else None
+                found.append((item["filename"], item["status"], previous))
+            if len(batch) < FILE_PAGE:
                 break
-        # GitHub lists at most 3000 files. Never treat a partial list as the whole change.
-        require(seen == pull["changed_files"], "Incomplete list of changed files")
+        distinct = {name for name, _, _ in found}
+        require(len(found) == len(distinct) == expected, "Incomplete list of changed files")
+        return found
+
+    def changed_folders(self, pr, actor, sha):
+        """Match the PR's files to registered folders. The hosted parser reads only .openci_cf/.
+
+        GitHub does not say which commit a page describes. Read the list twice, with the pull
+        request checked before, between and after. A push that is undone in between shows as a
+        difference between the two lists.
+        """
+        deadline = time.monotonic() + FILE_SECONDS
+        pull = self.pull(pr, actor)
+        unmoved(pull, pull, sha)
+        require(re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"]), "Invalid commit")
+        expected = pull["changed_files"]
+        require(type(expected) is int and expected <= FILE_LIMIT, "Incomplete list of changed files")
+        files = self.files(pr, expected, deadline)
+        unmoved(pull, self.request(f"pulls/{pr}"), sha)
+        require(
+            self.files(pr, expected, deadline) == files,
+            "Pull request changed while its files were read",
+        )
+        unmoved(pull, self.pull(pr, actor), sha)
+        names = {name for name, status, _ in files if status != "removed"}
+        removed = {name for name, status, _ in files if status == "removed"}
+        removed |= {previous for _, status, previous in files if status == "renamed"}
         changed = names | removed
         affected = [
             name

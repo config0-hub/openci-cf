@@ -24,11 +24,13 @@ COMMENT_ERRORS = (Failure, HTTPException, OSError, ValueError, RuntimeError, Bot
 REGISTRY_ERRORS = (Conflict, BotoCoreError, ClientError)
 
 
+def registered(git, run):
+    """A comment ID belongs to the run's own repository. Another registration must not use it."""
+    return git.repo == run["repo_name"] and git.settings["trigger_id"] == run["trigger_id"]
+
+
 def verify(git, run):
-    require(
-        git.repo == run["repo_name"] and git.settings["trigger_id"] == run["trigger_id"],
-        "Registration changed",
-    )
+    require(registered(git, run), "Registration changed")
     if run.get("trigger_event"):
         require(git.settings.get("auto_preview") is True, "Automatic previews disabled")
     if run["ingress_source"] == "github":
@@ -126,8 +128,6 @@ def prepare(db, git, run):
 def select_changed(git, run):
     pr = run["notification_target"]["pr_number"]
     names, gone, pipelines = git.changed_folders(pr, run["actor"], run["commit_hash"])
-    # The file list follows the live head, so check that it still describes this commit.
-    verify(git, run)
     require(len(names) <= 20, "Too many changed folders")
     run.update(folders=names, unpreviewed=gone)
     if not names:
@@ -348,7 +348,7 @@ def unconfirmed(run, rows):
 def settle(git, run, rows, posted):
     """Turn the progress comment into a pointer. The run record stays the authority."""
     comment_id = run.get("progress_comment_id")
-    if not comment_id:
+    if not comment_id or not registered(git, run):
         return
     if not posted:
         result = unconfirmed(run, rows)
@@ -405,8 +405,7 @@ def finish(db, git, run, failure=None, *, interrupted=False):
     posted = False
     if (
         git
-        and git.repo == run["repo_name"]
-        and git.settings["trigger_id"] == run["trigger_id"]
+        and registered(git, run)
         and run["ingress_source"] == "github"
         and (not run.get("intent_id") or run["status"] != "succeeded")
     ):
@@ -458,7 +457,7 @@ def abort(db, run, notify):
     if notify and run["ingress_source"] == "github":
         try:
             git = GitHub(registration())
-            if git.repo == run["repo_name"] and git.settings["trigger_id"] == run["trigger_id"]:
+            if registered(git, run):
                 rows = [db.get(run["pk"], folder_key(name)) for name in run.get("jobs", [])]
                 # Finish may have posted before it stopped. Correct that result, never post another.
                 settle(git, run, rows, interruption(db, git, run, rows))

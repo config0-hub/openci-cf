@@ -363,6 +363,18 @@ def after_failure(run, rows, compact):
     action = run["action"]
     errors = [row for row in rows if row["status"] == "infrastructure_error"]
     reasons = {item.get("reason") for item in [run, *rows]}
+    busy = run.get("busy")
+    if busy and busy["active"]:
+        retry = "post a fresh confirmation" if "confirm" in run else f"comment `{read_command(run)}`"
+        return (
+            f"{code(busy['folder'])} is in use by run `{busy['run_id']}`, which holds its lock. Nothing "
+            f"was queued. Wait for that run's result, then {retry}."
+        )
+    if busy:
+        return (
+            f"Nothing was queued. {code(busy['folder'])} is still locked by run `{busy['run_id']}`."
+            + RECONCILE
+        )
     if compact:
         note = "This result cannot authorize a change. The operator console keeps the recorded evidence."
         if any(map(uncertain, rows)):
@@ -380,16 +392,8 @@ def after_failure(run, rows, compact):
         run.get("failure_stage") == "prepare" or INTERRUPTED_EARLY in reasons
     ):
         return "Job not dispatched. Correct the cause before a new request."
-    busy = run.get("busy")
-    if busy and busy["active"]:
-        retry = "post a fresh confirmation" if "confirm" in run else f"comment `{read_command(run)}`"
-        return (
-            f"{code(busy['folder'])} is in use by run `{busy['run_id']}`, which holds its lock. Nothing "
-            f"was queued. Wait for that run's result, then {retry}."
-        )
     if run["status"] == "infrastructure_error" or reasons & {"Target busy", "Token already used"}:
-        where = f"Nothing was queued. {code(busy['folder'])} is still locked." if busy else ""
-        return (where + RECONCILE).strip()
+        return RECONCILE.strip()
     if "Head moved" in reasons and "confirm" in run and not run.get("selection"):
         # Verification failed before token lookup. Do not infer a target or prior outcome.
         return "Check the original run. Do not resubmit while its outcome is uncertain."
@@ -400,7 +404,12 @@ def after_failure(run, rows, compact):
                 f"If none appears, comment `{read_command(run)}`."
             )
         return f"Retry on the current head with `{read_command(run)}`."
-    if reasons & {"Too many changed folders", "Incomplete list of changed files"}:
+    if reasons & {
+        "Too many changed folders",
+        "Incomplete list of changed files",
+        "Pull request changed while its files were read",
+        "Changed files took too long to read",
+    }:
         return "Nothing was previewed. Comment `cf plan FOLDER,FOLDER` with up to 20 folders at a time."
     if action in GRACE and reasons & {
         "Head moved",

@@ -3,6 +3,7 @@
 import base64
 import json
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from botocore.exceptions import ClientError
@@ -122,6 +123,152 @@ def test_head_can_return_within_one_second(auto):
     assert len(h.outer) == len(h.requests) == 3
     assert h.accept(events[0])["created"] is False and h.accept(events[2])["created"] is False
     assert reply(events[1])[1]["ignored"] and len(h.outer) == 3
+
+
+# Changed files
+
+
+def file(name, status="modified", **extra):
+    return {"filename": name, "status": status, **extra}
+
+
+def two_pages(h):
+    """The second registered folder is the only file on the second page."""
+    other(h)
+    h.files += [file(f"lib/{n:04d}") for n in range(99)]
+    h.files.append(file("other/.openci_cf/template.yaml"))
+
+
+def on_read(h, monkeypatch, react):
+    """Call react with the number of each file request, its page and its answer."""
+    call, reads = h.github, []
+
+    def watched(path, *args):
+        result = call(path, *args)
+        if path.startswith("pulls/7/files?"):
+            reads.append(int(path.split("page=")[-1]))
+            result = react(len(reads), reads[-1], result)
+        return result
+
+    monkeypatch.setattr(h, "github", watched)
+    return reads
+
+
+def assert_no_preview(h, run):
+    assert "jobs" not in run and not h.requests and "review_published" not in run
+    assert "owner" not in (h.db.get("stack#" + h.target["identity"]) or {})
+    h.run("cf apply " + FOLDER, "failed")
+    assert "Missing plan" in h.comments[-1] and h.stack.called is None
+
+
+def test_complete_pages_reach_the_confirmation_prompt(auto, monkeypatch):
+    h = auto
+    two_pages(h)
+    reads = on_read(h, monkeypatch, lambda number, page, result: result)
+    run = h.run(pushed(h, FIRST))
+    assert run["jobs"] == [FOLDER, "other"] and run["review_published"] is True
+    assert reads == [1, 2, 1, 2]
+    for folder in run["jobs"]:
+        h.run("cf apply " + folder)
+        assert h.token()
+
+
+@pytest.mark.parametrize("second", [[file("lib/0098")], []])
+def test_repeated_or_missing_file_starts_nothing(auto, monkeypatch, second):
+    h = auto
+    two_pages(h)
+    on_read(h, monkeypatch, lambda number, page, result: second if page == 2 else result)
+    run = h.run(pushed(h, FIRST), "failed")
+    assert run["reason"] == "Incomplete list of changed files"
+    assert "Comment `cf plan FOLDER,FOLDER`" in h.comments[-1]
+    assert_no_preview(h, run)
+
+
+@pytest.mark.parametrize("pages", [1, 2])
+@pytest.mark.parametrize("first_pass", [True, False])
+def test_push_undone_between_checks_starts_nothing(auto, monkeypatch, pages, first_pass):
+    """The head is the same at every check, and the other commit's list has the same length."""
+    h = auto
+    if pages == 2:
+        two_pages(h)
+    else:
+        other(h)
+        h.files.append(file("other/.openci_cf/template.yaml"))
+    moved = pages if first_pass else 2 * pages
+    on_read(
+        h,
+        monkeypatch,
+        lambda number, page, result: [*result[:-1], file("zz/readme")] if number == moved else result,
+    )
+    run = h.run(pushed(h, FIRST), "failed")
+    assert run["reason"] == "Pull request changed while its files were read"
+    assert "Comment `cf plan FOLDER,FOLDER`" in h.comments[-1]
+    assert_no_preview(h, run)
+
+
+@pytest.mark.parametrize("last_read", [1, 2])
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("base", "Pull request changed while its files were read"),
+        ("count", "Pull request changed while its files were read"),
+        ("head", "Head moved"),
+        ("branch", None),
+    ],
+)
+def test_pull_request_moving_during_the_reads_starts_nothing(
+    auto, monkeypatch, change, reason, last_read
+):
+    h = auto
+    pull = h.github("pulls/7")
+    later = {
+        "base": {"base": dict(pull["base"], sha="e" * 40)},
+        "count": {"changed_files": 2},
+        "head": {"head": dict(pull["head"], sha=NEXT)},
+        "branch": {"base": dict(pull["base"], ref="release")},
+    }[change]
+
+    def move(number, page, result):
+        if number == last_read:
+            h.pulls["pulls/7"] = {**pull, **later}
+        return result
+
+    on_read(h, monkeypatch, move)
+    run = h.run(pushed(h, FIRST), "failed")
+    assert reason is None or run["reason"] == reason
+    h.pulls.clear()
+    assert_no_preview(h, run)
+
+
+def test_slow_file_list_stops_before_the_controller_times_out(auto, monkeypatch):
+    h = auto
+    two_pages(h)
+    seconds = iter(range(0, 10000, 100))
+    monkeypatch.setattr(github, "time", SimpleNamespace(monotonic=lambda: next(seconds)))
+    reads = on_read(h, monkeypatch, lambda number, page, result: result)
+    run = h.run(pushed(h, FIRST), "failed")
+    assert reads == [1, 2] and run["reason"] == "Changed files took too long to read"
+    assert_no_preview(h, run)
+
+
+@pytest.mark.parametrize("number", [3000, 3001])
+def test_file_limit(auto, monkeypatch, number):
+    h = auto
+    h.files += [file(f"lib/{n:04d}") for n in range(number - 1)]
+    reads = on_read(h, monkeypatch, lambda number, page, result: result)
+    if number == 3000:
+        assert h.run(pushed(h, FIRST))["jobs"] == [FOLDER] and reads == [*range(1, 32)] * 2
+    else:
+        run = h.run(pushed(h, FIRST), "failed")
+        assert run["reason"] == "Incomplete list of changed files" and not reads
+
+
+def test_renamed_config_that_is_added_again_is_previewed(auto):
+    h = auto
+    config = FOLDER + "/.openci_cf/config.yaml"
+    h.files = [file("moved.yaml", "renamed", previous_filename=config), file(config, "added")]
+    run = h.run(pushed(h, FIRST))
+    assert run["jobs"] == [FOLDER] and run["unpreviewed"] == []
 
 
 # Lost lock
@@ -298,6 +445,41 @@ def test_lost_interruption_response_is_not_called_posted(host, monkeypatch):
     h.step("abort")
     assert len(h.comments) == 2
     assert "could not be confirmed" in h.edits[1] and "Do not resubmit" in h.edits[1]
+
+
+@pytest.mark.parametrize("phase", ["finish", "abort"])
+@pytest.mark.parametrize("setting", ["repo", "trigger_id"])
+def test_changed_registration_edits_no_comment(host, phase, setting):
+    h = host
+    pk = previewed(h)
+    original = h.settings[setting]
+    h.settings[setting] = "different/repo" if setting == "repo" else "different"
+    h.step(phase)
+    assert h.edits == {} and len(h.comments) == 1
+    run = h.db.get(pk)
+    assert run["status"] != "succeeded" and "review_published" not in run
+    h.settings[setting] = original
+    h.step("finish")
+    assert h.edits == {} and len(h.comments) == 1
+
+
+def test_correction_of_a_lost_result_stays_in_its_repository(host, monkeypatch):
+    h = host
+    previewed(h)
+    put = Registry.put
+
+    def crash(self, row, **kwargs):
+        if row.get("review_published"):
+            raise OSError("private")
+        return put(self, row, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Registry, "put", crash)
+        with pytest.raises(RuntimeError):
+            h.step("finish")
+    h.settings["repo"] = "different/repo"
+    h.step("abort")
+    assert h.edits == {} and len(h.comments) == 2
 
 
 def test_lost_apply_response_does_not_question_the_change(host, monkeypatch):

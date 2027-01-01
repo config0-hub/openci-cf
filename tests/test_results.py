@@ -11,7 +11,7 @@ from test_hosted import FOLDER, SHA, FakeStack
 from openci_cf.console import snapshot
 from openci_cf.hosted import github, ingress, review
 from openci_cf.hosted.registry import folder_key
-from openci_cf.hosted.report import summary
+from openci_cf.hosted.report import after_failure, summary
 
 pytest_plugins = ["test_hosted"]
 NEXT = "b" * 40
@@ -588,7 +588,9 @@ def test_busy_target_says_wait_then_recover(host):
     h.run_id = owner
     h.step("abort")
     h.run("cf plan " + FOLDER, "failed")
-    assert "still locked" in h.comments[-1] and "Do not resubmit" in h.comments[-1]
+    for text in (h.comments[-1], after_failure(h.db.get("run#" + h.run_id), [], True)):
+        assert f"still locked by run `{owner}`" in text and "Do not resubmit" in text
+        assert "Split the request" not in text
 
 
 def test_result_for_an_older_commit_offers_no_apply(host, monkeypatch):
