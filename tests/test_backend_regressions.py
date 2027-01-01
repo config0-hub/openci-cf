@@ -227,7 +227,7 @@ def test_repeated_or_missing_file_starts_nothing(auto, monkeypatch, files):
 
 
 @pytest.mark.parametrize("commit", [ANCESTOR, SHA])
-@pytest.mark.parametrize("fault", ["truncated", "unavailable"])
+@pytest.mark.parametrize("fault", ["truncated", "unavailable", "timeout", "missing_flag"])
 def test_unreadable_tree_starts_nothing(auto, monkeypatch, commit, fault):
     h = auto
     changes(h, 301)
@@ -237,15 +237,25 @@ def test_unreadable_tree_starts_nothing(auto, monkeypatch, commit, fault):
             return result
         if fault == "unavailable":
             raise Failure("GitHub request failed")
+        if fault == "timeout":
+            raise TimeoutError("private")
+        if fault == "missing_flag":
+            return {"tree": result["tree"]}
         # The last folder is missing, and GitHub says so.
         return {"truncated": True, "tree": result["tree"][:-1]}
 
     with monkeypatch.context() as patch:
         on_read(h, patch, broken)
-        run = h.run(pushed(h, FIRST), "failed")
-        assert run["reason"] == (
-            "Incomplete list of changed files" if fault == "truncated" else "GitHub request failed"
-        )
+        unreadable = fault in ("timeout", "missing_flag")
+        run = h.run(pushed(h, FIRST), "infrastructure_error" if unreadable else "failed")
+        if unreadable:
+            assert "could not verify the changed files" in h.comments[-1]
+            assert "private" not in h.comments[-1]
+        else:
+            assert run["reason"] == (
+                "Incomplete list of changed files" if fault == "truncated" else "GitHub request failed"
+            )
+        assert "Comment `cf plan FOLDER,FOLDER`" in h.comments[-1]
         assert_no_preview(h, run)
     assert_confirmable(h, h.run(pushed(h, NEXT)))
 

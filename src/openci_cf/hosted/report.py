@@ -388,6 +388,16 @@ def after_failure(run, rows, compact):
         if any(dispatch_possible(row) for row in errors):
             return "Dispatch may be unresolved." + RECONCILE
         return "Correct the cause before a new request."
+    if (
+        run.get("trigger_event")
+        and run.get("failure_stage") == "prepare"
+        and "selection" not in run
+        and (run["status"] == "infrastructure_error" or "GitHub request failed" in reasons)
+    ):
+        return (
+            "OpenCI could not verify the changed files on GitHub. Nothing was previewed. "
+            "Comment `cf plan FOLDER,FOLDER` with up to 20 folders at a time."
+        )
     if run["status"] == "infrastructure_error" and (
         run.get("failure_stage") == "prepare" or INTERRUPTED_EARLY in reasons
     ):
