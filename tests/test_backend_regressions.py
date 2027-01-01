@@ -274,6 +274,7 @@ def test_unreadable_tree_starts_nothing(auto, monkeypatch, commit, fault):
 def test_small_and_large_changes_select_the_same_folders(auto, number, change, previewed, unpreviewed):
     h = auto
     changes(h, number)
+    h.settings["targets"]["unchanged"] = dict(h.target, identity=f"{ACCOUNT}/{REGION}/unchanged")
     h.files[-1] = change
     run = h.run(pushed(h, FIRST))
     assert run["jobs"] == [FOLDER, *previewed] and run["unpreviewed"] == unpreviewed
